@@ -3,6 +3,7 @@ use shared::*;
 use std::env;
 use std::process;
 
+mod dsstore;
 mod fail;
 mod linux;
 mod macos;

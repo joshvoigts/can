@@ -1,7 +1,41 @@
+use crate::dsstore;
 use crate::fail;
+use crate::shared::TrashEntry;
+use std::fs;
+use std::path::Path;
 use std::process;
 use std::process::Command;
 use std::str::from_utf8;
+
+/// The items in a single trash directory: `~/.Trash` itself (unlike
+/// Linux, macOS keeps no `files`/`info` split), enriched with the
+/// put-back records Finder left behind when it trashed them.
+pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
+  let put_back =
+    dsstore::put_back_records(&trash_path.join(".DS_Store"));
+  let mut entries = Vec::new();
+
+  let dir_entries = match fs::read_dir(trash_path) {
+    Ok(dir_entries) => dir_entries,
+    Err(_) => return entries,
+  };
+
+  for dir_entry in dir_entries.flatten() {
+    let name = dir_entry.file_name().to_string_lossy().to_string();
+    if name == ".DS_Store" {
+      continue;
+    }
+    let original_path =
+      put_back.get(&name).and_then(|record| record.path(&name));
+    entries.push(TrashEntry {
+      name,
+      original_path,
+      deletion_date: None,
+    });
+  }
+
+  entries
+}
 
 pub fn empty_trash(verbose: bool) {
   let as_cmd = "tell application \"Finder\" to empty trash";
@@ -28,18 +62,14 @@ fn run_applescript(as_cmd: String) -> Result<String, String> {
   let res = Command::new("osascript").args(["-e", &as_cmd]).output();
   match res {
     Ok(output) => {
-      if output.stderr.len() > 0 {
+      if !output.stderr.is_empty() {
         let err = from_utf8(&output.stderr)
-          .unwrap_or_else(|_| "Unknown UTF-8 error".into())
+          .unwrap_or("Unknown UTF-8 error")
           .to_owned();
         return Err(err);
       }
-      return Ok(
-        from_utf8(&output.stdout)
-          .unwrap_or_else(|_| "".into())
-          .to_owned(),
-      );
+      Ok(from_utf8(&output.stdout).unwrap_or("").to_owned())
     }
-    Err(err) => return Err(err.to_string()),
+    Err(err) => Err(err.to_string()),
   }
 }

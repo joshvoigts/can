@@ -1,14 +1,15 @@
 use crate::fail;
-use crate::shared::{get_all_trash_paths, get_home_trash_path};
-use chrono;
-use filetime;
-use libc;
+use crate::shared::{
+  get_all_trash_paths, get_home_trash_path, TrashEntry,
+};
+use chrono::Local;
+use filetime::FileTime;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::env;
+use std::env::consts;
 use std::fs;
-use std::io::{self};
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Error, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::SystemTime;
@@ -40,16 +41,38 @@ pub fn empty_trash(verbose: bool) {
     if files_dir.exists() {
       // Recursively remove all files and directories
       if let Ok(entries) = fs::read_dir(&files_dir) {
-        for entry in entries {
-          if let Ok(entry) = entry {
-            let path = entry.path();
-            let result = if path.is_dir() {
-              fs::remove_dir_all(&path)
-            } else {
-              fs::remove_file(&path)
-            };
+        for entry in entries.flatten() {
+          let path = entry.path();
+          let result = if path.is_dir() {
+            fs::remove_dir_all(&path)
+          } else {
+            fs::remove_file(&path)
+          };
 
-            match result {
+          match result {
+            Ok(_) => {}
+            Err(e) => {
+              if verbose {
+                eprintln!(
+                  "Warning: Failed to remove {}: {}",
+                  path.display(),
+                  e
+                );
+              }
+              had_errors = true;
+            }
+          }
+        }
+      }
+    }
+
+    if info_dir.exists() {
+      // Remove all trashinfo files
+      if let Ok(entries) = fs::read_dir(&info_dir) {
+        for entry in entries.flatten() {
+          let path = entry.path();
+          if path.is_file() {
+            match fs::remove_file(&path) {
               Ok(_) => {}
               Err(e) => {
                 if verbose {
@@ -60,32 +83,6 @@ pub fn empty_trash(verbose: bool) {
                   );
                 }
                 had_errors = true;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if info_dir.exists() {
-      // Remove all trashinfo files
-      if let Ok(entries) = fs::read_dir(&info_dir) {
-        for entry in entries {
-          if let Ok(entry) = entry {
-            let path = entry.path();
-            if path.is_file() {
-              match fs::remove_file(&path) {
-                Ok(_) => {}
-                Err(e) => {
-                  if verbose {
-                    eprintln!(
-                      "Warning: Failed to remove {}: {}",
-                      path.display(),
-                      e
-                    );
-                  }
-                  had_errors = true;
-                }
               }
             }
           }
@@ -124,7 +121,7 @@ pub fn get_topdir_trash_paths() -> Vec<PathBuf> {
   let mut trash_paths = Vec::new();
   let uid = get_current_uid();
   // Only applicable on Linux
-  if env::consts::OS != "linux" {
+  if consts::OS != "linux" {
     return trash_paths;
   }
 
@@ -163,7 +160,7 @@ pub fn get_topdir_trash_paths() -> Vec<PathBuf> {
 
         // Try method (1): $topdir/.Trash/$uid
         let trash_method1 =
-          mount_point.join(".Trash").join(&uid.to_string());
+          mount_point.join(".Trash").join(uid.to_string());
         if trash_method1.exists()
           && is_valid_trash_dir(&trash_method1)
         {
@@ -173,7 +170,7 @@ pub fn get_topdir_trash_paths() -> Vec<PathBuf> {
 
         // Try method (2): $topdir/.Trash-$uid
         let trash_method2 =
-          mount_point.join(&format!(".Trash-{}", uid));
+          mount_point.join(format!(".Trash-{}", uid));
         if trash_method2.exists() {
           trash_paths.push(trash_method2);
         }
@@ -191,12 +188,12 @@ fn get_trash_path_for_file(file_path: &Path) -> Option<PathBuf> {
   let canonical_path = file_path.canonicalize().ok()?;
   let topdir = canonical_path.parent()?;
 
-  let trash_method1 = topdir.join(".Trash").join(&uid.to_string());
+  let trash_method1 = topdir.join(".Trash").join(uid.to_string());
   if trash_method1.exists() && is_valid_trash_dir(&trash_method1) {
     return Some(trash_method1);
   }
 
-  let trash_method2 = topdir.join(&format!(".Trash-{}", uid));
+  let trash_method2 = topdir.join(format!(".Trash-{}", uid));
   if trash_method2.exists() {
     return Some(trash_method2);
   }
@@ -225,13 +222,13 @@ fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
       if let Ok(times) = metadata.modified() {
         let _ = filetime::set_file_mtime(
           dest,
-          filetime::FileTime::from_system_time(times),
+          FileTime::from_system_time(times),
         );
       }
       if let Ok(times) = metadata.accessed() {
         let _ = filetime::set_file_atime(
           dest,
-          filetime::FileTime::from_system_time(times),
+          FileTime::from_system_time(times),
         );
       }
     }
@@ -246,15 +243,12 @@ fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
       } else {
         // Use copy with proper error handling
         if let Err(e) = fs::copy(&src, &dst) {
-          return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-              "Failed to copy {} to {}: {}",
-              src.display(),
-              dst.display(),
-              e
-            ),
-          ));
+          return Err(Error::other(format!(
+            "Failed to copy {} to {}: {}",
+            src.display(),
+            dst.display(),
+            e
+          )));
         }
 
         // Preserve file metadata
@@ -263,13 +257,13 @@ fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
           if let Ok(times) = metadata.modified() {
             let _ = filetime::set_file_mtime(
               &dst,
-              filetime::FileTime::from_system_time(times),
+              FileTime::from_system_time(times),
             );
           }
           if let Ok(times) = metadata.accessed() {
             let _ = filetime::set_file_atime(
               &dst,
-              filetime::FileTime::from_system_time(times),
+              FileTime::from_system_time(times),
             );
           }
         }
@@ -278,15 +272,12 @@ fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
   } else {
     // Use copy with proper error handling
     if let Err(e) = fs::copy(source, dest) {
-      return Err(io::Error::new(
-        io::ErrorKind::Other,
-        format!(
-          "Failed to copy {} to {}: {}",
-          source.display(),
-          dest.display(),
-          e
-        ),
-      ));
+      return Err(Error::other(format!(
+        "Failed to copy {} to {}: {}",
+        source.display(),
+        dest.display(),
+        e
+      )));
     }
 
     // Preserve file metadata
@@ -295,13 +286,13 @@ fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
       if let Ok(times) = metadata.modified() {
         let _ = filetime::set_file_mtime(
           dest,
-          filetime::FileTime::from_system_time(times),
+          FileTime::from_system_time(times),
         );
       }
       if let Ok(times) = metadata.accessed() {
         let _ = filetime::set_file_atime(
           dest,
-          filetime::FileTime::from_system_time(times),
+          FileTime::from_system_time(times),
         );
       }
     }
@@ -329,7 +320,7 @@ pub fn move_file_to_trash(files: &[String]) {
 
     let file_name = source_path
       .file_name()
-      .and_then(|s| Some(s.to_string_lossy().to_string()))
+      .map(|s| s.to_string_lossy().to_string())
       .unwrap_or_else(|| {
         fail!("can: Invalid file path for {}", file_path);
       });
@@ -420,8 +411,7 @@ fn find_unique_name(
 
   loop {
     let test_files_path = files_dir.join(&name);
-    let test_info_path =
-      info_dir.join(&format!("{}.trashinfo", name));
+    let test_info_path = info_dir.join(format!("{}.trashinfo", name));
 
     if !test_files_path.exists() && !test_info_path.exists() {
       return name;
@@ -475,7 +465,7 @@ fn create_atomic_trashinfo(
   // URL encode the path as required by the spec
   let encoded_path = encode(&original_path_str);
 
-  let deletion_date = chrono::Local::now();
+  let deletion_date = Local::now();
   let deletion_date_str =
     deletion_date.format("%Y-%m-%dT%H:%M:%S").to_string();
 
@@ -490,7 +480,7 @@ fn create_atomic_trashinfo(
   }
 
   // Create temp file with exclusive access
-  let file = fs::OpenOptions::new()
+  let file = OpenOptions::new()
     .write(true)
     .create_new(true)
     .open(&temp_path)?;
@@ -542,20 +532,18 @@ fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
 
     // Write to temp then rename using buffered writer
     let temp_path = cache_path.with_extension("tmp");
-    match fs::File::create(&temp_path).and_then(|file| {
+    match File::create(&temp_path).and_then(|file| {
       let mut writer = BufWriter::new(file);
 
       // First pass: scan the files directory to mark seen entries
       let files_dir = trash_path.join("files");
       let mut seen_entries = HashSet::new();
       if let Ok(entries) = fs::read_dir(&files_dir) {
-        for entry in entries {
-          if let Ok(entry) = entry {
-            let entry_name = entry.file_name();
-            let name_str = entry_name.to_string_lossy();
-            if let Ok(decoded_name) = decode(&name_str) {
-              seen_entries.insert(decoded_name.to_string());
-            }
+        for entry in entries.flatten() {
+          let entry_name = entry.file_name();
+          let name_str = entry_name.to_string_lossy();
+          if let Ok(decoded_name) = decode(&name_str) {
+            seen_entries.insert(decoded_name.to_string());
           }
         }
       }
@@ -566,9 +554,7 @@ fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
           // Use the URL-encoded name from cache_names
           let encoded_name = cache_names.get(&name).unwrap_or(&name);
           let line = format!("{} {} {}\n", size, mtime, encoded_name);
-          if let Err(e) = writer.write_all(line.as_bytes()) {
-            return Err(e);
-          }
+          writer.write_all(line.as_bytes())?;
         }
         // If not seen, the entry will be removed from cache (as per spec)
       }
@@ -596,26 +582,22 @@ fn calculate_directory_size(dir_path: &Path) -> io::Result<u64> {
   let mut total_size = 0u64;
 
   if let Ok(entries) = fs::read_dir(dir_path) {
-    for entry in entries {
-      if let Ok(entry) = entry {
-        let path = entry.path();
-        if path.is_dir() {
-          match calculate_directory_size(&path) {
-            Ok(size) => total_size += size,
-            Err(e) => {
-              // Log the error but continue with other entries
-              eprintln!(
-                "Warning: Failed to calculate size of {}: {}",
-                path.display(),
-                e
-              );
-            }
-          }
-        } else {
-          if let Ok(metadata) = fs::metadata(&path) {
-            total_size += metadata.len();
+    for entry in entries.flatten() {
+      let path = entry.path();
+      if path.is_dir() {
+        match calculate_directory_size(&path) {
+          Ok(size) => total_size += size,
+          Err(e) => {
+            // Log the error but continue with other entries
+            eprintln!(
+              "Warning: Failed to calculate size of {}: {}",
+              path.display(),
+              e
+            );
           }
         }
+      } else if let Ok(metadata) = fs::metadata(&path) {
+        total_size += metadata.len();
       }
     }
   }
@@ -638,4 +620,82 @@ fn get_trashinfo_mtime(trash_path: &Path, dir_name: &str) -> i64 {
     }
   }
   0
+}
+
+/// The items in a single trash directory: each `files/<name>` paired
+/// with the `info/<name>.trashinfo` that records where it came from.
+pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
+  let files_dir = trash_path.join("files");
+  let info_dir = trash_path.join("info");
+  let mut entries = Vec::new();
+
+  if !files_dir.exists() || !info_dir.exists() {
+    return entries;
+  }
+
+  let info_entries = match fs::read_dir(&info_dir) {
+    Ok(info_entries) => info_entries,
+    Err(_) => return entries,
+  };
+
+  for info_entry in info_entries.flatten() {
+    if let Some(entry) =
+      entry_from_paths(&files_dir, &info_entry.path(), trash_path)
+    {
+      entries.push(entry);
+    }
+  }
+
+  entries
+}
+
+fn entry_from_paths(
+  files_dir: &Path,
+  info_path: &Path,
+  trash_path: &Path,
+) -> Option<TrashEntry> {
+  let info_name =
+    info_path.file_name()?.to_string_lossy().to_string();
+  let name = info_name.strip_suffix(".trashinfo")?.to_string();
+
+  let files_path = files_dir.join(&name);
+  if !files_path.exists() {
+    return None;
+  }
+
+  let content = fs::read_to_string(info_path).ok()?;
+  let mut original_path = None;
+  let mut deletion_date = None;
+
+  for line in content.lines() {
+    // The spec says the first occurrence of each key wins.
+    if let Some(value) = line.strip_prefix("Path=") {
+      if original_path.is_some() {
+        continue;
+      }
+      // Relative paths are relative to the directory the trash
+      // directory sits in; absolute ones are used as they are. Either
+      // may be URL encoded.
+      let decoded = match decode(value) {
+        Ok(decoded) => decoded.to_string(),
+        Err(_) => value.to_string(),
+      };
+      let full_path = if decoded.starts_with('/') {
+        PathBuf::from(decoded)
+      } else {
+        trash_path.parent().unwrap_or(Path::new("/")).join(decoded)
+      };
+      original_path = Some(full_path.display().to_string());
+    } else if let Some(value) = line.strip_prefix("DeletionDate=") {
+      if deletion_date.is_none() {
+        deletion_date = Some(value.to_string());
+      }
+    }
+  }
+
+  Some(TrashEntry {
+    name,
+    original_path,
+    deletion_date,
+  })
 }
