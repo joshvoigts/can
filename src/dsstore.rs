@@ -25,7 +25,10 @@
 //! Writes are lazy, so an item trashed moments ago may not have its
 //! records on disk yet, and emptying the trash leaves records behind
 //! for items that are gone — which is why we enumerate the trash and
-//! look records up, rather than the other way round.
+//! look records up, rather than the other way round. A name trashed
+//! before can also carry an older record pointing somewhere else, so
+//! a caller needs the store's write time to tell a current record from
+//! a leftover one.
 
 use std::collections::HashMap;
 use std::fs;
@@ -37,9 +40,12 @@ const MAX_KEY_CHARS: u32 = 1024;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PutBack {
-  /// Original parent directory as Finder stored it. It may be relative
-  /// to the volume root and may be missing its leading `/`.
-  pub location: String,
+  /// Original parent directory as Finder stored it, or `None` when
+  /// there was no `ptbL` record at all. It may be relative to the
+  /// volume root and may be missing its leading `/`. An empty string
+  /// is the volume root itself: Finder stores a file trashed from `/`
+  /// that way.
+  pub location: Option<String>,
   /// Original name, which differs from the in-trash name when Finder
   /// had to rename the item to avoid a collision.
   pub original_name: String,
@@ -49,10 +55,7 @@ impl PutBack {
   /// The original path of `trashed_name`, or `None` when Finder left no
   /// usable location record.
   pub fn path(&self, trashed_name: &str) -> Option<String> {
-    let location = self.location.trim();
-    if location.is_empty() {
-      return None;
-    }
+    let location = self.location.as_deref()?.trim();
     let name = if self.original_name.is_empty() {
       trashed_name
     } else {
@@ -94,7 +97,7 @@ fn parse(data: &[u8]) -> HashMap<String, PutBack> {
           if let Some(value) = record.value {
             let entry = records.entry(record.key).or_default();
             if property == *b"ptbL" {
-              entry.location = value;
+              entry.location = Some(value);
             } else {
               entry.original_name = value;
             }
@@ -269,7 +272,10 @@ mod tests {
     ]);
     let records = parse(&data);
     let put_back = records.get("notes.txt").unwrap();
-    assert_eq!(put_back.location, "/Users/josh/Dev/");
+    assert_eq!(
+      put_back.location.as_deref(),
+      Some("/Users/josh/Dev/")
+    );
     assert_eq!(put_back.original_name, "notes.txt");
     assert_eq!(
       put_back.path("notes.txt").as_deref(),
@@ -326,6 +332,18 @@ mod tests {
   }
 
   #[test]
+  fn a_file_trashed_from_the_root_goes_back_to_the_root() {
+    // Finder stores an empty `ptbL` for a file trashed from `/`, which
+    // is a location, not a missing record.
+    let data = store(&[record("a.png", "ptbL", "ustr", &ustr(""))]);
+    let records = parse(&data);
+    assert_eq!(
+      records.get("a.png").unwrap().path("a.png").as_deref(),
+      Some("/a.png")
+    );
+  }
+
+  #[test]
   fn no_location_record_means_no_path() {
     let data =
       store(&[record("a.png", "ptbN", "ustr", &ustr("a.png"))]);
@@ -353,8 +371,8 @@ mod tests {
     ]);
     let records = parse(&data);
     assert_eq!(
-      records.get("a.png").unwrap().location,
-      "/tmp/".to_string()
+      records.get("a.png").unwrap().location.as_deref(),
+      Some("/tmp/")
     );
   }
 
@@ -383,7 +401,10 @@ mod tests {
     ]);
     let records = parse(&data);
     assert_eq!(records.len(), 1);
-    assert_eq!(records.get("a.png").unwrap().location, "/tmp/");
+    assert_eq!(
+      records.get("a.png").unwrap().location.as_deref(),
+      Some("/tmp/")
+    );
   }
 
   #[test]
@@ -395,7 +416,7 @@ mod tests {
     ]);
     let records = parse(&data);
     let put_back = records.get("a.png").unwrap();
-    assert_eq!(put_back.location, "/tmp/");
+    assert_eq!(put_back.location.as_deref(), Some("/tmp/"));
     assert_eq!(put_back.original_name, "");
   }
 
@@ -435,7 +456,7 @@ mod tests {
     assert_eq!(records.len(), 1);
     let put_back = records.get("db.sqlite3").unwrap();
     assert_eq!(put_back.original_name, "db.sqlite3");
-    assert_eq!(put_back.location, "");
+    assert_eq!(put_back.location, None);
   }
 
   #[test]
@@ -457,7 +478,7 @@ mod tests {
       for (key, put_back) in &records {
         let expected = full.get(key).expect("invented key");
         assert!(
-          put_back.location.is_empty()
+          put_back.location.is_none()
             || put_back.location == expected.location
         );
         assert!(

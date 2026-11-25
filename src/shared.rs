@@ -1,12 +1,15 @@
 use crate::fail;
 use crate::linux;
 use crate::macos;
+use filetime::FileTime;
 use optz::Optz;
 use std::env;
 use std::env::consts;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::{Duration, SystemTime};
 use xdg::BaseDirectories;
 
 /// One item sitting in a trash directory.
@@ -14,18 +17,23 @@ use xdg::BaseDirectories;
 /// Linux learns everything from the item's `.trashinfo` file. macOS
 /// learns the original path from Finder's `.DS_Store` put-back
 /// records, which carry no deletion date, so `deletion_date` is always
-/// `None` there and `original_path` appears only once Finder has
-/// flushed the record to disk.
+/// `None` there. `trashed_at` is when the item entered the trash, as
+/// best each platform can tell, and is what `--undo` orders by.
 #[derive(Debug, Clone)]
 pub(crate) struct TrashEntry {
   pub name: String,
+  /// Where the item sits inside the trash.
+  pub path: PathBuf,
+  /// The `.trashinfo` to drop once the item is back. Linux only.
+  pub info_path: Option<PathBuf>,
   pub original_path: Option<String>,
   pub deletion_date: Option<String>,
+  pub trashed_at: Option<SystemTime>,
 }
 
 pub fn empty(_optz: &Optz, verbose: bool) {
   match consts::OS {
-    "macos" => macos::empty_trash(verbose),
+    "macos" => macos::empty_trash(&get_home_trash_path(), verbose),
     "linux" => linux::empty_trash(verbose),
     _ => fail!("can: OS not supported"),
   }
@@ -157,4 +165,357 @@ pub fn move_files_to_trash(optz: &Optz, verbose: bool) {
   }
 
   process::exit(0);
+}
+
+/// Put back the items the user named, matching the names the trash
+/// shows (`--list`) rather than the names they had originally.
+pub fn restore(names: &[String], verbose: bool) {
+  if names.is_empty() {
+    fail!("can: --restore needs the name of something in the trash");
+  }
+
+  let entries = settled_entries();
+  let mut wanted: Vec<&TrashEntry> = Vec::new();
+  let mut failures = 0;
+
+  for name in names {
+    let matches: Vec<&TrashEntry> =
+      entries.iter().filter(|entry| &entry.name == name).collect();
+    if matches.is_empty() {
+      eprintln!("can: {}: no such item in the trash", name);
+      failures += 1;
+    }
+    wanted.extend(matches);
+  }
+
+  failures += restore_entries(&wanted, verbose);
+  if failures > 0 {
+    process::exit(1);
+  }
+}
+
+/// Put back everything that went into the trash with the newest item.
+pub fn undo(verbose: bool) {
+  let entries = settled_entries();
+  let wanted = newest(&entries);
+  if wanted.is_empty() {
+    fail!("can: Nothing in the trash to undo");
+  }
+  if restore_entries(&wanted, verbose) > 0 {
+    process::exit(1);
+  }
+}
+
+/// Every item, waiting out the platform's record lag first when the
+/// newest item has no usable record yet. Without this, `--undo` run
+/// straight after a trash reads whatever older record the name had.
+fn settled_entries() -> Vec<TrashEntry> {
+  get_all_trash_entries()
+}
+
+/// The entries that went into the trash with the newest one. `can a b
+/// c` is one command, so its items land within the same second and
+/// come back together; a command a second later stays separate.
+fn newest(entries: &[TrashEntry]) -> Vec<&TrashEntry> {
+  let newest = match entries.iter().filter_map(|e| e.trashed_at).max()
+  {
+    Some(newest) => newest,
+    None => return Vec::new(),
+  };
+
+  entries
+    .iter()
+    .filter(|entry| {
+      entry.trashed_at.is_some_and(|at| {
+        newest
+          .duration_since(at)
+          .is_ok_and(|age| age < Duration::from_secs(1))
+      })
+    })
+    .collect()
+}
+
+/// How many entries could not be put back.
+fn restore_entries(entries: &[&TrashEntry], verbose: bool) -> usize {
+  let mut failures = 0;
+  for entry in entries {
+    match restore_entry(entry) {
+      Ok(target) => {
+        if verbose {
+          println!("{}", target.display());
+        }
+      }
+      Err(e) => {
+        eprintln!("can: {}: {}", entry.name, e);
+        failures += 1;
+      }
+    }
+  }
+  failures
+}
+
+/// Move one entry back to where it came from, refusing to overwrite
+/// whatever is there now.
+fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
+  let original = entry
+    .original_path
+    .as_deref()
+    .ok_or("original location unknown")?;
+  let target = PathBuf::from(original);
+
+  if target.exists() {
+    return Err(format!("{} already exists", target.display()));
+  }
+
+  move_path(&entry.path, &target).map_err(|e| e.to_string())?;
+
+  if let Some(info_path) = &entry.info_path {
+    fs::remove_file(info_path).map_err(|e| {
+      format!(
+        "restored, but could not remove {}: {}",
+        info_path.display(),
+        e
+      )
+    })?;
+  }
+
+  Ok(target)
+}
+
+/// Move `from` to `to`, copying instead when they sit on different
+/// filesystems, which a rename cannot cross.
+fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+  match fs::rename(from, to) {
+    Err(e) if e.kind() == ErrorKind::CrossesDevices => {
+      copy_path(from, to)?;
+      remove_path(from)
+    }
+    result => result,
+  }
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+  if path.is_dir() {
+    fs::remove_dir_all(path)
+  } else {
+    fs::remove_file(path)
+  }
+}
+
+/// Copy `source` to `dest`, recursing into directories and carrying
+/// permissions and timestamps across.
+pub(crate) fn copy_path(
+  source: &Path,
+  dest: &Path,
+) -> io::Result<()> {
+  if !source.is_dir() {
+    fs::copy(source, dest)?;
+    return copy_metadata(source, dest);
+  }
+
+  fs::create_dir_all(dest)?;
+  copy_metadata(source, dest)?;
+
+  for entry in fs::read_dir(source)? {
+    let entry = entry?;
+    let src = entry.path();
+    let dst = dest.join(entry.file_name());
+    if src.is_dir() {
+      copy_path(&src, &dst)?;
+    } else {
+      fs::copy(&src, &dst)?;
+      copy_metadata(&src, &dst)?;
+    }
+  }
+
+  Ok(())
+}
+
+fn copy_metadata(source: &Path, dest: &Path) -> io::Result<()> {
+  let metadata = fs::metadata(source)?;
+  let _ = fs::set_permissions(dest, metadata.permissions());
+  if let Ok(times) = metadata.modified() {
+    let _ = filetime::set_file_mtime(
+      dest,
+      FileTime::from_system_time(times),
+    );
+  }
+  if let Ok(times) = metadata.accessed() {
+    let _ = filetime::set_file_atime(
+      dest,
+      FileTime::from_system_time(times),
+    );
+  }
+  Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::time::UNIX_EPOCH;
+
+  /// A scratch directory under the system temp dir, removed on drop.
+  struct Scratch(PathBuf);
+
+  impl Scratch {
+    fn new(name: &str) -> Self {
+      let path = env::temp_dir().join(format!(
+        "can-test-{}-{}",
+        process::id(),
+        name
+      ));
+      let _ = fs::remove_dir_all(&path);
+      fs::create_dir_all(&path).unwrap();
+      // macOS rewrites /var to /private/var, so only ever compare
+      // canonical paths.
+      Scratch(fs::canonicalize(&path).unwrap())
+    }
+  }
+
+  impl Drop for Scratch {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  /// A file moved out of `original_dir` and into the trash, named the
+  /// way Finder renames a collision.
+  fn trashed(
+    scratch: &Scratch,
+    original_dir: &Path,
+    original_name: &str,
+  ) -> TrashEntry {
+    let original = original_dir.join(original_name);
+    fs::write(&original, "contents").unwrap();
+
+    let trash = scratch.0.join("trash");
+    fs::create_dir_all(&trash).unwrap();
+    let name = format!("{} 1.00.00 PM", original_name);
+    let path = trash.join(&name);
+    fs::rename(&original, &path).unwrap();
+
+    TrashEntry {
+      name,
+      path,
+      info_path: None,
+      original_path: Some(original.display().to_string()),
+      deletion_date: None,
+      trashed_at: None,
+    }
+  }
+
+  #[test]
+  fn restore_puts_an_item_back() {
+    let scratch = Scratch::new("restore");
+    let original_dir = scratch.0.join("original");
+    fs::create_dir_all(&original_dir).unwrap();
+    let entry = trashed(&scratch, &original_dir, "a.txt");
+
+    let target = restore_entry(&entry).unwrap();
+
+    assert_eq!(target, original_dir.join("a.txt"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "contents");
+    assert!(!entry.path.exists());
+  }
+
+  #[test]
+  fn restore_refuses_to_overwrite() {
+    let scratch = Scratch::new("overwrite");
+    let original_dir = scratch.0.join("original");
+    fs::create_dir_all(&original_dir).unwrap();
+    let entry = trashed(&scratch, &original_dir, "a.txt");
+    fs::write(original_dir.join("a.txt"), "in the way").unwrap();
+
+    let err = restore_entry(&entry).unwrap_err();
+
+    assert!(err.contains("already exists"), "{}", err);
+    assert!(entry.path.exists());
+    assert_eq!(
+      fs::read_to_string(original_dir.join("a.txt")).unwrap(),
+      "in the way"
+    );
+  }
+
+  #[test]
+  fn restore_drops_the_info_file() {
+    let scratch = Scratch::new("info");
+    let original_dir = scratch.0.join("original");
+    fs::create_dir_all(&original_dir).unwrap();
+    let mut entry = trashed(&scratch, &original_dir, "a.txt");
+
+    let info = scratch.0.join("a.txt.trashinfo");
+    fs::write(&info, "[Trash Info]\n").unwrap();
+    entry.info_path = Some(info.clone());
+
+    restore_entry(&entry).unwrap();
+
+    assert!(!info.exists());
+  }
+
+  #[test]
+  fn restore_needs_a_known_original_location() {
+    let scratch = Scratch::new("unknown");
+    let entry = TrashEntry {
+      name: "a.txt".to_string(),
+      path: scratch.0.join("a.txt"),
+      info_path: None,
+      original_path: None,
+      deletion_date: None,
+      trashed_at: None,
+    };
+
+    assert_eq!(
+      restore_entry(&entry).unwrap_err(),
+      "original location unknown"
+    );
+  }
+
+  /// An entry carrying nothing but the time it entered the trash.
+  fn stamped(
+    name: &str,
+    trashed_at: Option<SystemTime>,
+  ) -> TrashEntry {
+    TrashEntry {
+      name: name.to_string(),
+      path: PathBuf::from(name),
+      info_path: None,
+      original_path: None,
+      deletion_date: None,
+      trashed_at,
+    }
+  }
+
+  fn names(entries: &[&TrashEntry]) -> Vec<String> {
+    entries.iter().map(|e| e.name.clone()).collect()
+  }
+
+  #[test]
+  fn undo_takes_the_whole_command() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let now = base + Duration::from_secs(60);
+    let entries = vec![
+      stamped("older", Some(base)),
+      stamped("a", Some(now)),
+      stamped("b", Some(now + Duration::from_millis(9))),
+    ];
+
+    assert_eq!(names(&newest(&entries)), ["a", "b"]);
+  }
+
+  #[test]
+  fn undo_keeps_separate_commands_separate() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries = vec![
+      stamped("earlier", Some(base)),
+      stamped("later", Some(base + Duration::from_secs(2))),
+    ];
+
+    assert_eq!(names(&newest(&entries)), ["later"]);
+  }
+
+  #[test]
+  fn undo_needs_a_timestamp() {
+    assert!(newest(&[]).is_empty());
+    assert!(newest(&[stamped("a", None)]).is_empty());
+  }
 }

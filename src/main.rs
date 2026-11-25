@@ -21,6 +21,16 @@ fn main() {
         .short("-l")
         .description("List trash contents"),
     )
+    .option(
+      Opt::flag("restore")
+        .short("-r")
+        .description("Put back the named items"),
+    )
+    .option(
+      Opt::flag("undo")
+        .short("-u")
+        .description("Put back the most recent items"),
+    )
     .option(Opt::flag("empty").short("-E").description("Empty trash"))
     .parse()
     .unwrap();
@@ -38,6 +48,26 @@ fn main() {
 
   if optz.has("empty").unwrap_or(false) {
     empty(&optz, verbose);
+    process::exit(0);
+  }
+
+  let restoring = optz.has("restore").unwrap_or(false);
+  let undoing = optz.has("undo").unwrap_or(false);
+
+  if restoring && undoing {
+    fail!("can: --restore and --undo do different things");
+  }
+
+  if restoring {
+    restore(&optz.rest, verbose);
+    process::exit(0);
+  }
+
+  if undoing {
+    if !optz.rest.is_empty() {
+      fail!("can: --undo takes no names (did you mean --restore?)");
+    }
+    undo(verbose);
     process::exit(0);
   }
 

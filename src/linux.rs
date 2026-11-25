@@ -1,15 +1,14 @@
 use crate::fail;
 use crate::shared::{
-  get_all_trash_paths, get_home_trash_path, TrashEntry,
+  copy_path, get_all_trash_paths, get_home_trash_path, TrashEntry,
 };
 use chrono::Local;
-use filetime::FileTime;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env::consts;
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Error, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::SystemTime;
@@ -212,94 +211,6 @@ fn get_current_uid() -> u32 {
   unsafe { libc::getuid() }
 }
 
-fn copy_file_to_trash(source: &Path, dest: &Path) -> io::Result<()> {
-  if source.is_dir() {
-    fs::create_dir_all(dest)?;
-
-    // Preserve directory metadata
-    if let Ok(metadata) = fs::metadata(source) {
-      let _ = fs::set_permissions(dest, metadata.permissions());
-      if let Ok(times) = metadata.modified() {
-        let _ = filetime::set_file_mtime(
-          dest,
-          FileTime::from_system_time(times),
-        );
-      }
-      if let Ok(times) = metadata.accessed() {
-        let _ = filetime::set_file_atime(
-          dest,
-          FileTime::from_system_time(times),
-        );
-      }
-    }
-
-    for entry in fs::read_dir(source)? {
-      let entry = entry?;
-      let src = entry.path();
-      let dst = dest.join(entry.file_name());
-
-      if src.is_dir() {
-        copy_file_to_trash(&src, &dst)?;
-      } else {
-        // Use copy with proper error handling
-        if let Err(e) = fs::copy(&src, &dst) {
-          return Err(Error::other(format!(
-            "Failed to copy {} to {}: {}",
-            src.display(),
-            dst.display(),
-            e
-          )));
-        }
-
-        // Preserve file metadata
-        if let Ok(metadata) = fs::metadata(src) {
-          let _ = fs::set_permissions(&dst, metadata.permissions());
-          if let Ok(times) = metadata.modified() {
-            let _ = filetime::set_file_mtime(
-              &dst,
-              FileTime::from_system_time(times),
-            );
-          }
-          if let Ok(times) = metadata.accessed() {
-            let _ = filetime::set_file_atime(
-              &dst,
-              FileTime::from_system_time(times),
-            );
-          }
-        }
-      }
-    }
-  } else {
-    // Use copy with proper error handling
-    if let Err(e) = fs::copy(source, dest) {
-      return Err(Error::other(format!(
-        "Failed to copy {} to {}: {}",
-        source.display(),
-        dest.display(),
-        e
-      )));
-    }
-
-    // Preserve file metadata
-    if let Ok(metadata) = fs::metadata(source) {
-      let _ = fs::set_permissions(dest, metadata.permissions());
-      if let Ok(times) = metadata.modified() {
-        let _ = filetime::set_file_mtime(
-          dest,
-          FileTime::from_system_time(times),
-        );
-      }
-      if let Ok(times) = metadata.accessed() {
-        let _ = filetime::set_file_atime(
-          dest,
-          FileTime::from_system_time(times),
-        );
-      }
-    }
-  }
-  Ok(())
-}
-
 pub fn move_file_to_trash(files: &[String]) {
   for file_path in files {
     let source_path = Path::new(file_path);
@@ -340,7 +251,7 @@ pub fn move_file_to_trash(files: &[String]) {
     let move_res = fs::rename(source_path, &dest_path);
     if let Err(_rename_err) = move_res {
       // Cross‑filesystem: copy then delete the original
-      if let Err(e) = copy_file_to_trash(source_path, &dest_path) {
+      if let Err(e) = copy_path(source_path, &dest_path) {
         fail!("can: Failed to move {} to trash: {}", file_path, e);
       }
       let remove_res = if source_path.is_dir() {
@@ -693,9 +604,17 @@ fn entry_from_paths(
     }
   }
 
+  // The info file is written when the item is trashed, so its mtime
+  // is when that happened. `--undo` orders by this.
+  let trashed_at =
+    fs::metadata(info_path).and_then(|m| m.modified()).ok();
+
   Some(TrashEntry {
     name,
+    path: files_path,
+    info_path: Some(info_path.to_path_buf()),
     original_path,
     deletion_date,
+    trashed_at,
   })
 }
