@@ -31,10 +31,7 @@ pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
     if name == ".DS_Store" {
       continue;
     }
-    let trashed_at = dir_entry
-      .metadata()
-      .ok()
-      .and_then(|metadata| trashed_at(&metadata));
+    let trashed_at = trashed_at(&dir_entry.path());
     // Records outlive their items, so a name that was trashed before
     // can still carry an older record pointing somewhere else. Only
     // believe one if Finder has written the store since this item was
@@ -72,13 +69,91 @@ fn could_know(
 
 /// When Finder moved the item into the trash, as best we can tell.
 ///
-/// Finder records no deletion date anywhere, but moving an item
-/// updates its inode's change time, so that is the move. It is only a
-/// proxy: any later metadata change (a permissions tweak, a new
-/// extended attribute) moves the change time forward too, which can
-/// make the item look newer than the `.DS_Store` record that describes
-/// it and send `--list`/`--restore` to `unknown`.
-fn trashed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
+/// Finder records no deletion date anywhere, but the filesystem keeps
+/// the "date added" its Trash window shows: the time the item was
+/// created or renamed into its directory, which the move to the trash
+/// sets. Failing that, moving an item updates its inode's change time,
+/// so that is the move. The change time is only a proxy: any later
+/// metadata change (a permissions tweak, a new extended attribute)
+/// moves it forward too, which can make the item look newer than the
+/// `.DS_Store` record that describes it and send `--list`/`--restore`
+/// to `unknown`.
+fn trashed_at(path: &Path) -> Option<SystemTime> {
+  added_at(path).or_else(|| {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    changed_at(&metadata)
+  })
+}
+
+/// When the item was added to the directory it sits in, which for an
+/// item in the trash is when it was trashed.
+///
+/// `stat` carries no such field, so it takes a `getattrlist` call, and
+/// only filesystems that record one answer. Symlinks are not followed,
+/// since it is the link that was trashed, not whatever it points at.
+#[cfg(target_os = "macos")]
+fn added_at(path: &Path) -> Option<SystemTime> {
+  use std::ffi::CString;
+  use std::os::unix::ffi::OsStrExt;
+
+  let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+  let mut request = libc::attrlist {
+    bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+    reserved: 0,
+    commonattr: libc::ATTR_CMN_ADDEDTIME,
+    volattr: 0,
+    dirattr: 0,
+    fileattr: 0,
+    forkattr: 0,
+  };
+
+  // getattrlist packs its reply with the length up front and the
+  // fields four-byte aligned, so a `timespec` does not land where
+  // `libc::timespec` would put it.
+  #[repr(C, packed(4))]
+  struct Reply {
+    length: u32,
+    added: libc::timespec,
+  }
+
+  let mut reply = Reply {
+    length: 0,
+    added: libc::timespec {
+      tv_sec: 0,
+      tv_nsec: 0,
+    },
+  };
+  let size = size_of::<Reply>();
+  // SAFETY: `path` is a valid NUL-terminated string, `request` and
+  // `reply` are live and sized as the call is told they are.
+  let listed = unsafe {
+    libc::getattrlist(
+      path.as_ptr(),
+      (&raw mut request).cast(),
+      (&raw mut reply).cast(),
+      size,
+      libc::FSOPT_NOFOLLOW,
+    )
+  };
+
+  // A filesystem that keeps no added time reports only the length,
+  // leaving the caller to fall back to the change time.
+  if listed != 0 || reply.length as usize != size {
+    return None;
+  }
+  let added = reply.added;
+  let secs = u64::try_from(added.tv_sec).ok()?;
+  let nanos = u32::try_from(added.tv_nsec).ok()?;
+  UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn added_at(_path: &Path) -> Option<SystemTime> {
+  None
+}
+
+/// The inode's change time: when its metadata last changed.
+fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
   let secs = u64::try_from(metadata.ctime()).ok()?;
   let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
   UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
@@ -336,5 +411,103 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
 
     assert!(result.is_err());
+  }
+
+  /// How stale a timestamp taken just now may look and still count.
+  const FRESH: Duration = Duration::from_secs(5);
+
+  fn fresh(at: SystemTime) -> bool {
+    SystemTime::now()
+      .duration_since(at)
+      .is_ok_and(|age| age < FRESH)
+  }
+
+  #[test]
+  fn trashing_an_item_moves_its_added_time() {
+    let dir = temp_dir("added-move");
+    let original_dir = dir.join("original");
+    let trash = dir.join("trash");
+    fs::create_dir_all(&original_dir).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+
+    let original = original_dir.join("a.txt");
+    fs::write(&original, "contents").unwrap();
+    // Filesystems that keep no added time leave nothing to check.
+    let Some(created) = added_at(&original) else {
+      fs::remove_dir_all(&dir).unwrap();
+      return;
+    };
+    assert!(fresh(created), "{:?} is not fresh", created);
+
+    // The move has to land later than the creation for the test to
+    // tell whether it moved the added time at all.
+    thread::sleep(Duration::from_millis(20));
+    let trashed = trash.join("a.txt");
+    fs::rename(&original, &trashed).unwrap();
+
+    let moved = added_at(&trashed).unwrap();
+    assert!(
+      moved > created,
+      "{:?} did not move past {:?}",
+      moved,
+      created
+    );
+    assert_eq!(trashed_at(&trashed), Some(moved));
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_later_metadata_change_leaves_the_trashed_time_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("added-ctime");
+    let item = dir.join("a.txt");
+    fs::write(&item, "contents").unwrap();
+    let Some(added) = added_at(&item) else {
+      fs::remove_dir_all(&dir).unwrap();
+      return;
+    };
+
+    thread::sleep(Duration::from_millis(20));
+    let mut permissions = fs::metadata(&item).unwrap().permissions();
+    permissions.set_mode(0o600);
+    fs::set_permissions(&item, permissions).unwrap();
+
+    let metadata = fs::symlink_metadata(&item).unwrap();
+    let changed = changed_at(&metadata).unwrap();
+    assert!(
+      changed > added,
+      "{:?} did not move past {:?}",
+      changed,
+      added
+    );
+    assert_eq!(trashed_at(&item), Some(added));
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_dangling_symlink_still_knows_when_it_was_trashed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("added-symlink");
+    let link = dir.join("gone.txt");
+    symlink(dir.join("missing"), &link).unwrap();
+
+    let trashed = trashed_at(&link).unwrap();
+    assert!(fresh(trashed), "{:?} is not fresh", trashed);
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn a_missing_item_has_no_trashed_time() {
+    let dir = temp_dir("added-missing");
+    let gone = dir.join("gone.txt");
+
+    assert_eq!(trashed_at(&gone), None);
+
+    fs::remove_dir_all(&dir).unwrap();
   }
 }

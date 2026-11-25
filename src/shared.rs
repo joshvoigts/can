@@ -1,6 +1,7 @@
 use crate::fail;
 use crate::linux;
 use crate::macos;
+use chrono::{DateTime, Local};
 use filetime::FileTime;
 use optz::Optz;
 use std::env;
@@ -18,7 +19,8 @@ use xdg::BaseDirectories;
 /// learns the original path from Finder's `.DS_Store` put-back
 /// records, which carry no deletion date, so `deletion_date` is always
 /// `None` there. `trashed_at` is when the item entered the trash, as
-/// best each platform can tell, and is what `--undo` orders by.
+/// best each platform can tell, and is what `--undo` orders by and
+/// what `--list` shows when no date was recorded.
 #[derive(Debug, Clone)]
 pub(crate) struct TrashEntry {
   pub name: String,
@@ -67,14 +69,26 @@ pub fn list(_optz: &Optz, verbose: bool) {
     }
     let original =
       entry.original_path.as_deref().unwrap_or("unknown");
-    match entry.deletion_date.as_deref() {
-      Some(deletion_date) => println!(
+    match deletion_stamp(&entry) {
+      Some(deleted) => println!(
         "{} (deleted: {}, original: {})",
-        entry.name, deletion_date, original
+        entry.name, deleted, original
       ),
       None => println!("{} (original: {})", entry.name, original),
     }
   }
+}
+
+/// When the item was deleted, as best the platform can say: the
+/// `DeletionDate` Linux records, or failing that the time the item
+/// entered the trash.
+fn deletion_stamp(entry: &TrashEntry) -> Option<String> {
+  if let Some(date) = &entry.deletion_date {
+    return Some(date.clone());
+  }
+  let at = entry.trashed_at?;
+  let local: DateTime<Local> = at.into();
+  Some(local.format("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
 pub fn get_all_trash_paths() -> Vec<PathBuf> {
@@ -645,5 +659,33 @@ mod tests {
   fn undo_needs_a_timestamp() {
     assert!(newest(&[]).is_empty());
     assert!(newest(&[stamped("a", None)]).is_empty());
+  }
+
+  #[test]
+  fn a_recorded_date_is_the_stamp() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entry = dated("a", "2026-11-25T14:00:00", Some(base));
+
+    assert_eq!(
+      deletion_stamp(&entry).as_deref(),
+      Some("2026-11-25T14:00:00")
+    );
+  }
+
+  #[test]
+  fn a_stamp_falls_back_to_the_trash_time() {
+    let at = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entry = stamped("a", Some(at));
+    let local: DateTime<Local> = at.into();
+
+    assert_eq!(
+      deletion_stamp(&entry),
+      Some(local.format("%Y-%m-%dT%H:%M:%S").to_string())
+    );
+  }
+
+  #[test]
+  fn a_stamp_needs_a_time_from_somewhere() {
+    assert_eq!(deletion_stamp(&stamped("a", None)), None);
   }
 }
