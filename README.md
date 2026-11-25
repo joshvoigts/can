@@ -122,6 +122,21 @@ they describe no longer exist, so nothing can be restored to the wrong
 place. What they leak is history — the names of files you deleted and
 where they used to live. Purging is about that, not about repair.
 
+### Inspecting `.DS_Store`
+
+`scripts/dsstore-records.pl` dumps the records in a store, so you can
+see what Finder actually wrote without building `can`. It uses the
+same scan-the-bytes approach as `src/dsstore.rs`:
+
+    $ scripts/dsstore-records.pl ptb ~/.Trash/.DS_Store
+    at 4172: key=notes.txt tag=ptbL type=ustr value=/Users/josh/notes/
+    at 4240: key=notes.txt tag=ptbN type=ustr value=notes.txt
+
+The first argument filters on the key (the item's name inside the
+trash) or the property tag, so `ptb` finds the put-back records and a
+name finds everything about one item. Omit it for every record. The
+files default to `~/.Trash/.DS_Store`.
+
 ### Release Instructions
 
     cargo build --release
