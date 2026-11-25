@@ -6,7 +6,7 @@ use optz::Optz;
 use std::env;
 use std::env::consts;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, SystemTime};
@@ -184,7 +184,7 @@ pub fn restore(names: &[String], verbose: bool) {
     fail!("can: --restore needs the name of something in the trash");
   }
 
-  let entries = settled_entries();
+  let entries = get_all_trash_entries();
   let mut wanted: Vec<&TrashEntry> = Vec::new();
   let mut failures = 0;
 
@@ -206,7 +206,7 @@ pub fn restore(names: &[String], verbose: bool) {
 
 /// Put back everything that went into the trash with the newest item.
 pub fn undo(verbose: bool) {
-  let entries = settled_entries();
+  let entries = get_all_trash_entries();
   let wanted = newest(&entries);
   if wanted.is_empty() {
     fail!("can: Nothing in the trash to undo");
@@ -216,33 +216,46 @@ pub fn undo(verbose: bool) {
   }
 }
 
-/// Every item, waiting out the platform's record lag first when the
-/// newest item has no usable record yet. Without this, `--undo` run
-/// straight after a trash reads whatever older record the name had.
-fn settled_entries() -> Vec<TrashEntry> {
-  get_all_trash_entries()
-}
+/// How close two trash times must be to count as one command when the
+/// platform records no batch stamp. Only macOS needs this.
+const UNDO_WINDOW: Duration = Duration::from_secs(1);
 
-/// The entries that went into the trash with the newest one. `can a b
-/// c` is one command, so its items land within the same second and
-/// come back together; a command a second later stays separate.
+/// The entries that went into the trash with the newest one.
 fn newest(entries: &[TrashEntry]) -> Vec<&TrashEntry> {
-  let newest = match entries.iter().filter_map(|e| e.trashed_at).max()
-  {
-    Some(newest) => newest,
-    None => return Vec::new(),
+  let anchor = entries
+    .iter()
+    .filter(|entry| entry.trashed_at.is_some())
+    .max_by_key(|entry| entry.trashed_at);
+  let Some(anchor) = anchor else {
+    return Vec::new();
   };
 
   entries
     .iter()
-    .filter(|entry| {
-      entry.trashed_at.is_some_and(|at| {
-        newest
-          .duration_since(at)
-          .is_ok_and(|age| age < Duration::from_secs(1))
-      })
-    })
+    .filter(|entry| same_batch(entry, anchor))
     .collect()
+}
+
+/// Whether `entry` went into the trash in the same command as `anchor`.
+///
+/// Linux writes a `DeletionDate` into each `.trashinfo`, and `can`
+/// stamps a whole invocation with one, so an exact match is one
+/// command no matter how long the batch took to trash. macOS records
+/// no such stamp, so there we fall back to items that landed within
+/// `UNDO_WINDOW` of the anchor.
+fn same_batch(entry: &TrashEntry, anchor: &TrashEntry) -> bool {
+  if let (Some(date), Some(anchor_date)) =
+    (&entry.deletion_date, &anchor.deletion_date)
+  {
+    return date == anchor_date;
+  }
+
+  match (entry.trashed_at, anchor.trashed_at) {
+    (Some(at), Some(anchor_at)) => anchor_at
+      .duration_since(at)
+      .is_ok_and(|age| age < UNDO_WINDOW),
+    _ => false,
+  }
 }
 
 /// How many entries could not be put back.
@@ -273,8 +286,23 @@ fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
     .ok_or("original location unknown")?;
   let target = PathBuf::from(original);
 
-  if target.exists() {
-    return Err(format!("{} already exists", target.display()));
+  // `Path::exists` follows symlinks, so a dangling one reads as free
+  // and the move would silently replace it. Only `NotFound` means the
+  // target is genuinely free.
+  match fs::symlink_metadata(&target) {
+    Err(e) if e.kind() == ErrorKind::NotFound => {}
+    Ok(_) => {
+      return Err(format!("{} already exists", target.display()))
+    }
+    Err(e) => return Err(format!("{}: {}", target.display(), e)),
+  }
+
+  // Refuse when the folder is gone rather than let a cross-filesystem
+  // copy recreate it: that would not be putting the item back.
+  if let Some(parent) = target.parent() {
+    if !parent.is_dir() {
+      return Err(format!("{} no longer exists", parent.display()));
+    }
   }
 
   move_path(&entry.path, &target).map_err(|e| e.to_string())?;
@@ -298,7 +326,18 @@ fn move_path(from: &Path, to: &Path) -> io::Result<()> {
   match fs::rename(from, to) {
     Err(e) if e.kind() == ErrorKind::CrossesDevices => {
       copy_path(from, to)?;
-      remove_path(from)
+      // The item is back, but a copy still sits in the trash. Say so,
+      // since the next attempt would be refused as "already exists".
+      remove_path(from).map_err(|e| {
+        Error::new(
+          e.kind(),
+          format!(
+            "copied to {}, but could not remove the trash copy: {}",
+            to.display(),
+            e
+          ),
+        )
+      })
     }
     result => result,
   }
@@ -463,6 +502,39 @@ mod tests {
   }
 
   #[test]
+  fn restore_refuses_a_dangling_symlink() {
+    let scratch = Scratch::new("dangling");
+    let original_dir = scratch.0.join("original");
+    fs::create_dir_all(&original_dir).unwrap();
+    let entry = trashed(&scratch, &original_dir, "a.txt");
+
+    // `exists()` would call this free; the move must not replace it.
+    let in_the_way = original_dir.join("a.txt");
+    std::os::unix::fs::symlink(scratch.0.join("gone"), &in_the_way)
+      .unwrap();
+
+    let err = restore_entry(&entry).unwrap_err();
+
+    assert!(err.contains("already exists"), "{}", err);
+    assert!(entry.path.exists());
+    assert!(fs::symlink_metadata(&in_the_way).is_ok());
+  }
+
+  #[test]
+  fn restore_refuses_when_the_folder_is_gone() {
+    let scratch = Scratch::new("gone");
+    let original_dir = scratch.0.join("original");
+    fs::create_dir_all(&original_dir).unwrap();
+    let entry = trashed(&scratch, &original_dir, "a.txt");
+    fs::remove_dir_all(&original_dir).unwrap();
+
+    let err = restore_entry(&entry).unwrap_err();
+
+    assert!(err.contains("no longer exists"), "{}", err);
+    assert!(entry.path.exists());
+  }
+
+  #[test]
   fn restore_needs_a_known_original_location() {
     let scratch = Scratch::new("unknown");
     let entry = TrashEntry {
@@ -495,6 +567,17 @@ mod tests {
     }
   }
 
+  /// An entry carrying a recorded deletion date, the way Linux does.
+  fn dated(
+    name: &str,
+    deletion_date: &str,
+    trashed_at: Option<SystemTime>,
+  ) -> TrashEntry {
+    let mut entry = stamped(name, trashed_at);
+    entry.deletion_date = Some(deletion_date.to_string());
+    entry
+  }
+
   fn names(entries: &[&TrashEntry]) -> Vec<String> {
     entries.iter().map(|e| e.name.clone()).collect()
   }
@@ -518,6 +601,41 @@ mod tests {
     let entries = vec![
       stamped("earlier", Some(base)),
       stamped("later", Some(base + Duration::from_secs(2))),
+    ];
+
+    assert_eq!(names(&newest(&entries)), ["later"]);
+  }
+
+  #[test]
+  fn undo_takes_a_slow_batch() {
+    // One `can` invocation stamps every item with the same
+    // DeletionDate, so the whole batch comes back even if a
+    // cross-filesystem copy took seconds.
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries = vec![
+      dated("a", "2026-11-25T14:00:00", Some(base)),
+      dated(
+        "b",
+        "2026-11-25T14:00:00",
+        Some(base + Duration::from_secs(9)),
+      ),
+    ];
+
+    assert_eq!(names(&newest(&entries)), ["a", "b"]);
+  }
+
+  #[test]
+  fn undo_keeps_different_batches_apart() {
+    // Different DeletionDate means a different command, even when the
+    // two landed within a second of each other.
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries = vec![
+      dated("earlier", "2026-11-25T14:00:00", Some(base)),
+      dated(
+        "later",
+        "2026-11-25T14:00:01",
+        Some(base + Duration::from_millis(500)),
+      ),
     ];
 
     assert_eq!(names(&newest(&entries)), ["later"]);

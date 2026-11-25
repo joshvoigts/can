@@ -1,6 +1,7 @@
 use optz::{Opt, Optz};
 use shared::*;
 use std::env;
+use std::env::consts;
 use std::process;
 
 mod dsstore;
@@ -51,26 +52,26 @@ fn main() {
     process::exit(0);
   }
 
-  // Purging empties the trash itself, so it replaces emptying rather
-  // than following it.
   let emptying = optz.has("empty").unwrap_or(false);
   let purging = optz.has("purge").unwrap_or(false);
-
-  if purging {
-    if !optz.rest.is_empty() {
-      fail!("can: --purge takes no names");
-    }
-    purge(&optz, verbose);
-  } else if emptying {
-    empty(&optz, verbose);
-  }
-
-  if emptying || purging {
-    process::exit(0);
-  }
-
   let restoring = optz.has("restore").unwrap_or(false);
   let undoing = optz.has("undo").unwrap_or(false);
+
+  // Purging empties the trash itself, so it replaces emptying rather
+  // than following it. Both act on the whole trash, so a name or a
+  // restore flag alongside them is a mistake, not something to ignore.
+  if emptying || purging {
+    let action = if purging { "--purge" } else { "--empty" };
+    if restoring || undoing || !optz.rest.is_empty() {
+      fail!("can: {} takes no names or other actions", action);
+    }
+    if purging {
+      purge(&optz, verbose);
+    } else {
+      empty(&optz, verbose);
+    }
+    process::exit(0);
+  }
 
   if restoring && undoing {
     fail!("can: --restore and --undo do different things");
@@ -107,5 +108,13 @@ fn help(optz: &Optz) {
       opt.long,
       opt.description.as_deref().unwrap_or("")
     )
+  }
+  if consts::OS == "macos" {
+    println!();
+    println!(
+      "On macOS this only sees ~/.Trash. Items trashed from another \
+       volume live in that volume's trash, out of reach of --list, \
+       --restore, --undo and --purge."
+    );
   }
 }

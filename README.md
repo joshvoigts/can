@@ -37,6 +37,11 @@ comes from the put-back records Finder keeps in `~/.Trash/.DS_Store`,
 which are written lazily — an item trashed moments ago may not have
 one yet, and there is no deletion date to show.
 
+On macOS `can` only looks at `~/.Trash`. Items trashed from another
+volume go to that volume's trash, where `--list`, `--restore` and
+`--undo` don't see them and `--purge` doesn't reach their records.
+`can --help` says so too.
+
 ### Restoring
 
     $ can --restore "notes.txt 7.52.59 PM"
@@ -45,9 +50,13 @@ one yet, and there is no deletion date to show.
 `--restore` puts back the items you name, using the name each one has
 *inside* the trash, which is what `--list` prints. `--undo` puts back
 everything that went into the trash along with the most recent item,
-so `can a b c` followed by `can --undo` returns all three; it groups
-by the second, so items from separate commands a second apart stay
-separate.
+so `can a b c` followed by `can --undo` returns all three.
+
+On Linux `can` stamps every item of one invocation with the same
+deletion date, so a batch comes back together however long it took to
+trash. macOS records no such stamp, so there `--undo` falls back to
+grouping items trashed within a second of the newest; a long batch may
+come back in pieces.
 
 Restoring never overwrites. If something now sits at the original
 path, or the original path's folder is gone, that item stays in the
@@ -69,11 +78,15 @@ get reused, so a record read moments after a trash can be an older one
 for a different item that happened to have the same name. `can` only
 trusts a record when `.DS_Store` has been written since the item was
 trashed; when it hasn't, `--list` shows `unknown` and restoring
-refuses rather than guessing. Finder rewrites the store only when its
-own UI gets an event — switching spaces, opening the Trash — not on a
-timer and not in answer to an AppleScript request, so an item dragged
-to the Trash seconds ago may need the Trash opened in Finder before it
-can be put back.
+refuses rather than guessing. The trash time comes from the item's
+change time, so changing its metadata after trashing — a permissions
+tweak, a new extended attribute — can make it look newer than its
+record and land it in `unknown` until Finder rewrites the store.
+Finder rewrites the store only when its own UI gets an event —
+switching spaces, opening the Trash — not on a timer and not in
+answer to an AppleScript request, so an item dragged to the Trash
+seconds ago may need the Trash opened in Finder before it can be put
+back.
 
 ### Emptying
 

@@ -212,6 +212,12 @@ fn get_current_uid() -> u32 {
 }
 
 pub fn move_file_to_trash(files: &[String]) {
+  // One stamp for the whole invocation, so every item of one `can`
+  // command shares a DeletionDate and `--undo` can put the batch back
+  // together no matter how long the trashing took.
+  let deletion_date =
+    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+
   for file_path in files {
     let source_path = Path::new(file_path);
 
@@ -275,9 +281,12 @@ pub fn move_file_to_trash(files: &[String]) {
     }
 
     // Create .trashinfo file atomically after move succeeds
-    if let Err(err) =
-      create_atomic_trashinfo(&info_path, source_path, &trash_path)
-    {
+    if let Err(err) = create_atomic_trashinfo(
+      &info_path,
+      source_path,
+      &trash_path,
+      &deletion_date,
+    ) {
       // If we cannot write the metadata, roll back the moved file
       let _ = if dest_path.is_dir() {
         fs::remove_dir_all(&dest_path)
@@ -347,6 +356,7 @@ fn create_atomic_trashinfo(
   info_path: &Path,
   original_path: &Path,
   trash_path: &Path,
+  deletion_date: &str,
 ) -> io::Result<()> {
   let temp_path = info_path.with_extension("trashinfo.tmp");
 
@@ -376,13 +386,9 @@ fn create_atomic_trashinfo(
   // URL encode the path as required by the spec
   let encoded_path = encode(&original_path_str);
 
-  let deletion_date = Local::now();
-  let deletion_date_str =
-    deletion_date.format("%Y-%m-%dT%H:%M:%S").to_string();
-
   let info_content = format!(
     "[Trash Info]\nPath={}\nDeletionDate={}\n",
-    encoded_path, deletion_date_str
+    encoded_path, deletion_date
   );
 
   // Ensure parent directory exists
@@ -605,7 +611,8 @@ fn entry_from_paths(
   }
 
   // The info file is written when the item is trashed, so its mtime
-  // is when that happened. `--undo` orders by this.
+  // is when that happened. `--undo` orders by this and groups by the
+  // `DeletionDate` above.
   let trashed_at =
     fs::metadata(info_path).and_then(|m| m.modified()).ok();
 

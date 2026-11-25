@@ -55,7 +55,10 @@ impl PutBack {
   /// The original path of `trashed_name`, or `None` when Finder left no
   /// usable location record.
   pub fn path(&self, trashed_name: &str) -> Option<String> {
-    let location = self.location.as_deref()?.trim();
+    // No trimming: a leading space is a legal first component of a
+    // relative location, and the value can't end in whitespace since
+    // it ends in `/`.
+    let location = self.location.as_deref()?;
     let name = if self.original_name.is_empty() {
       trashed_name
     } else {
@@ -309,6 +312,17 @@ mod tests {
     assert_eq!(
       records.get("a.png").unwrap().path("a.png").as_deref(),
       Some("/Users/josh/Desktop/a.png")
+    );
+  }
+
+  #[test]
+  fn keeps_spaces_at_the_start_of_a_relative_location() {
+    let data =
+      store(&[record("a.png", "ptbL", "ustr", &ustr(" My Folder/"))]);
+    let records = parse(&data);
+    assert_eq!(
+      records.get("a.png").unwrap().path("a.png").as_deref(),
+      Some("/ My Folder/a.png")
     );
   }
 

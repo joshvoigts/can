@@ -2,6 +2,7 @@ use crate::dsstore;
 use crate::fail;
 use crate::shared::TrashEntry;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process;
@@ -69,9 +70,14 @@ fn could_know(
   }
 }
 
-/// When Finder moved the item into the trash. It records no deletion
-/// date anywhere, but moving an item updates its inode's change time,
-/// so that is the move.
+/// When Finder moved the item into the trash, as best we can tell.
+///
+/// Finder records no deletion date anywhere, but moving an item
+/// updates its inode's change time, so that is the move. It is only a
+/// proxy: any later metadata change (a permissions tweak, a new
+/// extended attribute) moves the change time forward too, which can
+/// make the item look newer than the `.DS_Store` record that describes
+/// it and send `--list`/`--restore` to `unknown`.
 fn trashed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
   let secs = u64::try_from(metadata.ctime()).ok()?;
   let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
@@ -152,11 +158,16 @@ pub fn purge(trash_path: &Path, verbose: bool) {
   // Finder says it emptied the trash even when something in it
   // survives — locked, or owned by someone else — and that item's
   // record is the only copy of where it came from.
-  if has_items(trash_path) {
-    fail!(
+  match has_items(trash_path) {
+    Ok(false) => {}
+    Ok(true) => fail!(
       "can: Trash still has items; kept the records of where they \
        came from"
-    );
+    ),
+    Err(e) => fail!(
+      "can: Could not read the trash, so kept its records: {}",
+      e
+    ),
   }
 
   stop_finder();
@@ -180,14 +191,19 @@ pub fn purge(trash_path: &Path, verbose: bool) {
 
 /// Whether the trash holds anything besides its own store, so that
 /// removing the store could cost a record for an item still there.
-fn has_items(trash_path: &Path) -> bool {
-  let Ok(entries) = fs::read_dir(trash_path) else {
-    return false;
-  };
-
-  entries
-    .flatten()
-    .any(|entry| entry.file_name().to_str() != Some(".DS_Store"))
+///
+/// A trash that isn't there holds nothing; any other read failure is
+/// an error, not an empty trash, so the caller can keep the records.
+fn has_items(trash_path: &Path) -> io::Result<bool> {
+  match fs::read_dir(trash_path) {
+    Ok(entries) => Ok(
+      entries
+        .flatten()
+        .any(|entry| entry.file_name().to_str() != Some(".DS_Store")),
+    ),
+    Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+    Err(e) => Err(e),
+  }
 }
 
 /// Quit Finder and wait for it to be gone. Nothing has to start it
@@ -278,7 +294,7 @@ mod tests {
     let dir = temp_dir("store-only");
     fs::write(dir.join(".DS_Store"), "z").unwrap();
 
-    assert!(!has_items(&dir));
+    assert!(!has_items(&dir).unwrap());
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -288,7 +304,7 @@ mod tests {
     fs::write(dir.join(".DS_Store"), "z").unwrap();
     fs::write(dir.join("a.txt"), "x").unwrap();
 
-    assert!(has_items(&dir));
+    assert!(has_items(&dir).unwrap());
     fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -298,6 +314,27 @@ mod tests {
       .join(format!("can-store-missing-{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
 
-    assert!(!has_items(&dir));
+    assert!(!has_items(&dir).unwrap());
+  }
+
+  #[test]
+  fn an_unreadable_trash_is_an_error_not_an_empty_one() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root can read anything, so there is no error to test for.
+    if unsafe { libc::geteuid() } == 0 {
+      return;
+    }
+
+    let dir = temp_dir("unreadable");
+    fs::set_permissions(&dir, Permissions::from_mode(0o000)).unwrap();
+
+    let result = has_items(&dir);
+
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert!(result.is_err());
   }
 }
