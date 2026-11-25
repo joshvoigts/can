@@ -33,8 +33,18 @@ pub(crate) struct TrashEntry {
 
 pub fn empty(_optz: &Optz, verbose: bool) {
   match consts::OS {
-    "macos" => macos::empty_trash(&get_home_trash_path(), verbose),
+    "macos" => macos::empty_trash(verbose),
     "linux" => linux::empty_trash(verbose),
+    _ => fail!("can: OS not supported"),
+  }
+}
+
+pub fn purge(_optz: &Optz, verbose: bool) {
+  match consts::OS {
+    "macos" => macos::purge(&get_home_trash_path(), verbose),
+    "linux" => {
+      fail!("can: --purge is for macOS; Linux keeps no such records")
+    }
     _ => fail!("can: OS not supported"),
   }
 }

@@ -5,8 +5,9 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::str::from_utf8;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The items in a single trash directory: `~/.Trash` itself (unlike
@@ -115,37 +116,19 @@ fn trash_with_command(file: &str) {
 
 /// Empty the trash.
 ///
-/// Finder is asked first: it empties every trash on the machine, not
-/// just this one, copes with locked files, and keeps its own state
-/// straight. Nothing user-supplied goes into that script, so the
-/// quoting hazards of trashing don't apply. If Finder can't be asked —
-/// no automation permission, or it failed — the contents are removed
-/// here instead.
-/// Empty the trash.
-///
 /// Finder does the emptying: it clears every volume's trash, not just
-/// this one, and copes with locked files. It also owns
-/// `~/.Trash/.DS_Store`, so the store is only removed afterwards when
-/// the trash really is empty — records for items that survived would
-/// be lost otherwise — and even then it is best-effort, since Finder
-/// can write its cached copy back.
-pub fn empty_trash(trash_path: &Path, verbose: bool) {
+/// this one, and copes with locked files.
+///
+/// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
+/// left alone. Deleting it doesn't stick: Finder holds it in memory
+/// and writes its copy back on its next UI event, so the records would
+/// return. They are also harmless — `get_entries` only trusts a record
+/// written since the item was trashed, and the items they describe are
+/// gone.
+pub fn empty_trash(verbose: bool) {
   let as_cmd = "tell application \"Finder\" to empty trash";
-  if run_applescript(as_cmd.to_string()).is_err() {
-    return;
-  }
-
-  let store = trash_path.join(".DS_Store");
-  if holds_only_the_store(trash_path) && store.exists() {
-    if let Err(e) = fs::remove_file(&store) {
-      if verbose {
-        eprintln!(
-          "Warning: Failed to remove {}: {}",
-          store.display(),
-          e
-        );
-      }
-    }
+  if let Err(e) = run_applescript(as_cmd.to_string()) {
+    fail!("can: Failed to empty the trash: {}", e);
   }
 
   if verbose {
@@ -153,16 +136,89 @@ pub fn empty_trash(trash_path: &Path, verbose: bool) {
   }
 }
 
-/// Whether the trash holds nothing but its own store, so removing the
-/// store cannot cost a record for an item that is still there.
-fn holds_only_the_store(trash_path: &Path) -> bool {
+/// Empty the trash and then remove the put-back store for good, so the
+/// names and original folders of everything trashed stop being
+/// recorded.
+///
+/// The store can't simply be deleted: Finder keeps it in memory and
+/// writes its copy back on its next UI event, which is why emptying on
+/// its own leaves it alone. So Finder is quit first, and the store is
+/// removed only once it is gone — that way a flush on the way out
+/// can't undo the removal. launchd starts Finder again on its own, and
+/// the store it builds then is empty.
+pub fn purge(trash_path: &Path, verbose: bool) {
+  empty_trash(verbose);
+
+  // Finder says it emptied the trash even when something in it
+  // survives — locked, or owned by someone else — and that item's
+  // record is the only copy of where it came from.
+  if has_items(trash_path) {
+    fail!(
+      "can: Trash still has items; kept the records of where they \
+       came from"
+    );
+  }
+
+  stop_finder();
+
+  let store = trash_path.join(".DS_Store");
+  if !store.exists() {
+    if verbose {
+      println!("No put-back records to remove");
+    }
+    return;
+  }
+
+  if let Err(e) = fs::remove_file(&store) {
+    fail!("can: Failed to remove {}: {}", store.display(), e);
+  }
+
+  if verbose {
+    println!("Removed {}", store.display());
+  }
+}
+
+/// Whether the trash holds anything besides its own store, so that
+/// removing the store could cost a record for an item still there.
+fn has_items(trash_path: &Path) -> bool {
   let Ok(entries) = fs::read_dir(trash_path) else {
     return false;
   };
 
   entries
     .flatten()
-    .all(|entry| entry.file_name().to_str() == Some(".DS_Store"))
+    .any(|entry| entry.file_name().to_str() != Some(".DS_Store"))
+}
+
+/// Quit Finder and wait for it to be gone. Nothing has to start it
+/// again: launchd keeps it alive.
+fn stop_finder() {
+  if !finder_running() {
+    return;
+  }
+
+  // A failure here means Finder left on its own, which is the state we
+  // were after anyway.
+  let _ = Command::new("killall").arg("Finder").status();
+
+  for _ in 0..50 {
+    if !finder_running() {
+      return;
+    }
+    thread::sleep(Duration::from_millis(100));
+  }
+
+  fail!("can: Finder did not quit; nothing was removed");
+}
+
+fn finder_running() -> bool {
+  Command::new("killall")
+    .args(["-0", "Finder"])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .map(|status| status.success())
+    .unwrap_or(false)
 }
 
 fn run_applescript(as_cmd: String) -> Result<String, String> {
@@ -182,6 +238,7 @@ fn run_applescript(as_cmd: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::path::PathBuf;
 
   fn at(secs: u64) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(secs))
@@ -205,37 +262,42 @@ mod tests {
     assert!(could_know(None, None));
   }
 
-  #[test]
-  fn a_trash_holding_only_the_store_can_lose_it() {
-    let dir = std::env::temp_dir()
-      .join(format!("can-store-only-{}", process::id()));
+  fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "can-{}-{}",
+      tag,
+      process::id()
+    ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn a_store_on_its_own_is_not_an_item() {
+    let dir = temp_dir("store-only");
     fs::write(dir.join(".DS_Store"), "z").unwrap();
 
-    assert!(holds_only_the_store(&dir));
+    assert!(!has_items(&dir));
     fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
-  fn a_trash_still_holding_an_item_keeps_the_store() {
-    let dir = std::env::temp_dir()
-      .join(format!("can-store-item-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+  fn anything_beside_the_store_is_an_item() {
+    let dir = temp_dir("store-item");
     fs::write(dir.join(".DS_Store"), "z").unwrap();
     fs::write(dir.join("a.txt"), "x").unwrap();
 
-    assert!(!holds_only_the_store(&dir));
+    assert!(has_items(&dir));
     fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
-  fn a_missing_trash_does_not_look_empty() {
+  fn a_missing_trash_holds_no_items() {
     let dir = std::env::temp_dir()
       .join(format!("can-store-missing-{}", process::id()));
     let _ = fs::remove_dir_all(&dir);
 
-    assert!(!holds_only_the_store(&dir));
+    assert!(!has_items(&dir));
   }
 }

@@ -23,6 +23,7 @@ to `rm`.
         -r, --restore                    Put back the named items
         -u, --undo                       Put back the most recent items
         -E, --empty                      Empty trash
+        -P, --purge                      Empty trash and forget it (macOS)
         -h, --help                       Show this message
 
 ### Listing
@@ -82,13 +83,31 @@ On macOS `can` asks Finder to empty the trash, because Finder clears
 every volume's trash rather than just `~/.Trash`, and copes with
 locked files.
 
-Once the trash is empty, `can` also removes `~/.Trash/.DS_Store`,
-which otherwise keeps the name and original folder of every item ever
-trashed, long after the file itself is gone. It only does this when
-the trash really is empty, so records for items that survived a failed
-empty are kept, and it tolerates failure: Finder holds that file in
-memory and can write it back, so treat this as hygiene rather than
-erasure.
+`~/.Trash/.DS_Store` is Finder's file and emptying leaves it alone. It
+keeps the name and original folder of every item ever trashed, long
+after the file itself is gone, and deleting it doesn't help on its
+own: Finder holds the store in memory and writes its copy straight
+back on its next UI event.
+
+### Purging
+
+    $ can --purge
+
+`--purge` empties the trash and then removes those records for good. It
+quits Finder first and deletes the store only once Finder is gone, so
+a write on the way out can't bring the file back; launchd starts
+Finder again by itself, with an empty store. Finder's windows close
+and reopen, and anything Finder was copying is interrupted.
+
+If something survives the emptying — locked, or owned by another user
+— `can` keeps the store and exits non-zero, since that item's record
+is the only copy of where it came from.
+
+Leftover records are not a correctness problem in the meantime: `can`
+only trusts a record written since the item was trashed, and the items
+they describe no longer exist, so nothing can be restored to the wrong
+place. What they leak is history — the names of files you deleted and
+where they used to live. Purging is about that, not about repair.
 
 ### Release Instructions
 

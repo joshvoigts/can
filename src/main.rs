@@ -32,6 +32,11 @@ fn main() {
         .description("Put back the most recent items"),
     )
     .option(Opt::flag("empty").short("-E").description("Empty trash"))
+    .option(
+      Opt::flag("purge")
+        .short("-P")
+        .description("Empty trash and forget it (macOS)"),
+    )
     .parse()
     .unwrap();
 
@@ -46,8 +51,21 @@ fn main() {
     process::exit(0);
   }
 
-  if optz.has("empty").unwrap_or(false) {
+  // Purging empties the trash itself, so it replaces emptying rather
+  // than following it.
+  let emptying = optz.has("empty").unwrap_or(false);
+  let purging = optz.has("purge").unwrap_or(false);
+
+  if purging {
+    if !optz.rest.is_empty() {
+      fail!("can: --purge takes no names");
+    }
+    purge(&optz, verbose);
+  } else if emptying {
     empty(&optz, verbose);
+  }
+
+  if emptying || purging {
     process::exit(0);
   }
 
