@@ -3,7 +3,6 @@ use crate::linux;
 use crate::macos;
 use chrono::{DateTime, Local};
 use filetime::FileTime;
-use optz::Optz;
 use std::env;
 use std::env::consts;
 use std::fs;
@@ -33,7 +32,7 @@ pub(crate) struct TrashEntry {
   pub trashed_at: Option<SystemTime>,
 }
 
-pub fn empty(_optz: &Optz, verbose: bool) {
+pub fn empty(verbose: bool) {
   match consts::OS {
     "macos" => macos::empty_trash(verbose),
     "linux" => linux::empty_trash(verbose),
@@ -41,7 +40,7 @@ pub fn empty(_optz: &Optz, verbose: bool) {
   }
 }
 
-pub fn purge(_optz: &Optz, verbose: bool) {
+pub fn purge(verbose: bool) {
   match consts::OS {
     "macos" => macos::purge(&get_home_trash_path(), verbose),
     "linux" => {
@@ -51,7 +50,7 @@ pub fn purge(_optz: &Optz, verbose: bool) {
   }
 }
 
-pub fn list(_optz: &Optz, verbose: bool) {
+pub fn list(verbose: bool) {
   let mut entries = get_all_trash_entries();
 
   // Sort entries by name for consistent output
@@ -146,11 +145,11 @@ pub fn get_home_trash_path() -> PathBuf {
   }
 }
 
-pub fn move_files_to_trash(optz: &Optz, verbose: bool) {
+pub fn move_files_to_trash(paths: &[String], verbose: bool) {
   let mut to_delete: Vec<String> = Vec::new();
 
   // Validate all paths before processing
-  for arg in &optz.rest {
+  for arg in paths {
     let path = Path::new(&arg);
 
     if !path.exists() {
@@ -183,7 +182,7 @@ pub fn move_files_to_trash(optz: &Optz, verbose: bool) {
   }
 
   if verbose {
-    for arg in &optz.rest {
+    for arg in paths {
       println!("{}", arg);
     }
   }

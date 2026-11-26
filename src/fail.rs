@@ -2,7 +2,7 @@
 macro_rules! fail {
   ($($vars:expr),*) => {
     {
-      println!($($vars),*);
+      eprintln!($($vars),*);
       process::exit(1);
     }
   };

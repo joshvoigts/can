@@ -1,6 +1,5 @@
-use optz::{Opt, Optz};
+use clap::{Arg, ArgAction, ArgGroup, Command};
 use shared::*;
-use std::env;
 use std::env::consts;
 use std::process;
 
@@ -10,111 +9,199 @@ mod linux;
 mod macos;
 mod shared;
 
+/// Shown after the help on macOS, where the home trash is all `can`
+/// can see. Wrapped by hand: clap only wraps when built with
+/// `wrap_help`, which we leave off to keep the dependency small.
+const MACOS_NOTE: &str = concat!(
+  "On macOS this only sees ~/.Trash. Items trashed from another ",
+  "volume live in\n",
+  "that volume's trash, out of reach of --list, --restore, ",
+  "--undo and --purge.",
+);
+
 fn main() {
-  let optz = Optz::from_args("can", env::args().collect())
-    .option(
-      Opt::flag("verbose")
-        .short("-v")
-        .description("Run verbosely"),
-    )
-    .option(
-      Opt::flag("list")
-        .short("-l")
-        .description("List trash contents"),
-    )
-    .option(
-      Opt::flag("restore")
-        .short("-r")
-        .description("Put back the named items"),
-    )
-    .option(
-      Opt::flag("undo")
-        .short("-u")
-        .description("Put back the most recent items"),
-    )
-    .option(Opt::flag("empty").short("-E").description("Empty trash"))
-    .option(
-      Opt::flag("purge")
-        .short("-P")
-        .description("Empty trash and forget it (macOS)"),
-    )
-    .parse()
-    .unwrap();
+  let matches = command().get_matches();
 
-  let verbose = match optz.get::<bool>("verbose") {
-    Ok(Some(v)) => v,
-    Ok(None) => false,
-    Err(_) => false,
-  };
+  let verbose = matches.get_flag("verbose");
+  let files: Vec<String> = matches
+    .get_many::<String>("files")
+    .map(|values| values.cloned().collect())
+    .unwrap_or_default();
 
-  if optz.has("list").unwrap_or(false) {
-    list(&optz, verbose);
-    process::exit(0);
-  }
-
-  let emptying = optz.has("empty").unwrap_or(false);
-  let purging = optz.has("purge").unwrap_or(false);
-  let restoring = optz.has("restore").unwrap_or(false);
-  let undoing = optz.has("undo").unwrap_or(false);
-
-  // Purging empties the trash itself, so it replaces emptying rather
-  // than following it. Both act on the whole trash, so a name or a
-  // restore flag alongside them is a mistake, not something to ignore.
-  if emptying || purging {
-    let action = if purging { "--purge" } else { "--empty" };
-    if restoring || undoing || !optz.rest.is_empty() {
-      fail!("can: {} takes no names or other actions", action);
-    }
-    if purging {
-      purge(&optz, verbose);
-    } else {
-      empty(&optz, verbose);
-    }
-    process::exit(0);
-  }
-
-  if restoring && undoing {
-    fail!("can: --restore and --undo do different things");
-  }
-
-  if restoring {
-    restore(&optz.rest, verbose);
-    process::exit(0);
-  }
-
-  if undoing {
-    if !optz.rest.is_empty() {
-      fail!("can: --undo takes no names (did you mean --restore?)");
+  // The `action` group lets clap allow one action flag at a time, and
+  // every action but `--restore` rejects file names, so the order
+  // below never has to break a tie between what the user asked for.
+  if matches.get_flag("list") {
+    list(verbose);
+  } else if matches.get_flag("purge") {
+    purge(verbose);
+  } else if matches.get_flag("empty") {
+    empty(verbose);
+  } else if matches.get_flag("restore") {
+    restore(&files, verbose);
+  } else if matches.get_flag("undo") {
+    if !files.is_empty() {
+      crate::fail!(
+        "can: --undo takes no names (did you mean --restore?)"
+      );
     }
     undo(verbose);
-    process::exit(0);
-  }
-
-  // Get file arguments (non-option arguments)
-  if !optz.rest.is_empty() {
-    move_files_to_trash(&optz, verbose);
+  } else if !files.is_empty() {
+    move_files_to_trash(&files, verbose);
   } else {
-    help(&optz);
+    let _ = command().print_help();
   }
 }
 
-fn help(optz: &Optz) {
-  println!("Usage: can [options] file ...");
-  for opt in &optz.options {
-    let short_str = opt.short.as_deref().unwrap_or("");
-    println!(
-      "  {}, {:<10} {}",
-      short_str,
-      opt.long,
-      opt.description.as_deref().unwrap_or("")
+fn command() -> Command {
+  let command = Command::new("can")
+    .version(env!("CARGO_PKG_VERSION"))
+    .about("Move files to the trash")
+    .group(
+      ArgGroup::new("action")
+        .args(["list", "restore", "undo", "empty", "purge"]),
     )
-  }
+    .arg(
+      Arg::new("verbose")
+        .short('v')
+        .long("verbose")
+        .action(ArgAction::SetTrue)
+        .help("Run verbosely"),
+    )
+    .arg(
+      Arg::new("list")
+        .short('l')
+        .long("list")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("files")
+        .help("List trash contents"),
+    )
+    .arg(
+      Arg::new("restore")
+        .short('r')
+        .long("restore")
+        .action(ArgAction::SetTrue)
+        .help("Put back the named items"),
+    )
+    .arg(
+      Arg::new("undo")
+        .short('u')
+        .long("undo")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("files")
+        .help("Put back the most recent items"),
+    )
+    .arg(
+      Arg::new("empty")
+        .short('E')
+        .long("empty")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("files")
+        .help("Empty trash"),
+    )
+    .arg(
+      Arg::new("purge")
+        .short('P')
+        .long("purge")
+        .action(ArgAction::SetTrue)
+        .conflicts_with("files")
+        .help("Empty trash and forget it (macOS)"),
+    )
+    .arg(
+      Arg::new("files")
+        .value_name("file")
+        .num_args(0..)
+        .action(ArgAction::Append)
+        .help("Files to move to the trash"),
+    );
+
   if consts::OS == "macos" {
-    println!();
-    println!(
-      "On macOS this only sees ~/.Trash. Items trashed from another \
-       volume live in that volume's trash, out of reach of --list, \
-       --restore, --undo and --purge."
+    command.after_help(MACOS_NOTE)
+  } else {
+    command
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::command;
+  use clap::error::ErrorKind;
+  use clap::{ArgMatches, Error};
+
+  fn parse(args: &[&str]) -> Result<ArgMatches, Error> {
+    command().try_get_matches_from(args)
+  }
+
+  fn files(matches: &ArgMatches) -> Vec<String> {
+    matches
+      .get_many::<String>("files")
+      .map(|values| values.cloned().collect())
+      .unwrap_or_default()
+  }
+
+  #[test]
+  fn short_flags_cluster() {
+    let matches = parse(&["can", "-vl"]).unwrap();
+    assert!(matches.get_flag("verbose"));
+    assert!(matches.get_flag("list"));
+  }
+
+  #[test]
+  fn names_collect_in_order() {
+    let matches = parse(&["can", "a", "b"]).unwrap();
+    assert_eq!(files(&matches), ["a", "b"]);
+  }
+
+  #[test]
+  fn no_names_leaves_files_empty() {
+    let matches = parse(&["can", "-v"]).unwrap();
+    assert!(files(&matches).is_empty());
+  }
+
+  #[test]
+  fn double_dash_takes_dash_names() {
+    let matches = parse(&["can", "--", "-weird-name"]).unwrap();
+    assert_eq!(files(&matches), ["-weird-name"]);
+  }
+
+  #[test]
+  fn restore_takes_names() {
+    let matches = parse(&["can", "--restore", "name"]).unwrap();
+    assert!(matches.get_flag("restore"));
+    assert_eq!(files(&matches), ["name"]);
+  }
+
+  #[test]
+  fn actions_are_exclusive() {
+    let pairs = [
+      ["--list", "--restore"],
+      ["--restore", "--undo"],
+      ["--empty", "--purge"],
+      ["--purge", "--list"],
+    ];
+    for pair in pairs {
+      let error = parse(&["can", pair[0], pair[1]]).unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+  }
+
+  #[test]
+  fn only_restore_takes_names() {
+    for flag in ["--list", "--undo", "--empty", "--purge"] {
+      let error = parse(&["can", flag, "name"]).unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+  }
+
+  #[test]
+  fn help_and_version_are_answered() {
+    assert_eq!(
+      parse(&["can", "--help"]).unwrap_err().kind(),
+      ErrorKind::DisplayHelp
+    );
+    assert_eq!(
+      parse(&["can", "--version"]).unwrap_err().kind(),
+      ErrorKind::DisplayVersion
     );
   }
 }

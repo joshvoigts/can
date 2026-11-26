@@ -16,14 +16,30 @@ Command line tool for moving files to the trash as an alternative to `rm`.
 ## Usage
 
     $ can --help
-    usage: can [options] file ...
-        -v, --verbose                    Run verbosely
-        -l, --list                       List trash contents
-        -r, --restore                    Put back the named items
-        -u, --undo                       Put back the most recent items
-        -E, --empty                      Empty trash
-        -P, --purge                      Empty trash and forget it (macOS)
-        -h, --help                       Show this message
+    Move files to the trash
+
+    Usage: can [OPTIONS] [file]...
+
+    Arguments:
+      [file]...  Files to move to the trash
+
+    Options:
+      -v, --verbose  Run verbosely
+      -l, --list     List trash contents
+      -r, --restore  Put back the named items
+      -u, --undo     Put back the most recent items
+      -E, --empty    Empty trash
+      -P, --purge    Empty trash and forget it (macOS)
+      -h, --help     Print help
+      -V, --version  Print version
+
+    On macOS this only sees ~/.Trash. Items trashed from another volume live in
+    that volume's trash, out of reach of --list, --restore, --undo and --purge.
+
+Short options cluster, so `can -vl` is `can --verbose --list`. Use `--` to trash
+a file whose name begins with a dash: `can -- -weird-name`.
+
+The actions reject each other: `--list`, `--restore`, `--undo`, `--empty` and `--purge` are one at a time, and only `--restore` takes names, so `can -lE` and `can --undo notes.txt` are refused instead of one flag quietly winning. Nothing is touched when `can` refuses an argument.
 
 ### Listing
 
