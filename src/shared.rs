@@ -219,14 +219,43 @@ pub fn restore(names: &[String], verbose: bool) {
 }
 
 /// Put back everything that went into the trash with the newest item.
+///
+/// The whole batch is refused when any item has no record of where it
+/// came from. A batch trashed in one go keeps a record for its first
+/// item only, so putting back what can be placed would strand the rest
+/// with nothing to say the undo was half done.
 pub fn undo(verbose: bool) {
   let entries = get_all_trash_entries();
   let wanted = newest(&entries);
   if wanted.is_empty() {
     fail!("can: Nothing in the trash to undo");
   }
+  if let Some(reason) = undo_refusal(&wanted) {
+    fail!("can: {}", reason);
+  }
   if restore_entries(&wanted, verbose) > 0 {
     process::exit(1);
+  }
+}
+
+/// What stops `--undo` from putting a whole batch back, if anything.
+fn undo_refusal(entries: &[&TrashEntry]) -> Option<String> {
+  let unplaced = entries
+    .iter()
+    .filter(|entry| entry.original_path.is_none())
+    .count();
+  match unplaced {
+    0 => None,
+    1 => Some(
+      "--undo put nothing back: 1 item has no record of where it \
+       came from"
+        .to_string(),
+    ),
+    many => Some(format!(
+      "--undo put nothing back: {} items have no record of where \
+       they came from",
+      many
+    )),
   }
 }
 
@@ -273,8 +302,13 @@ fn same_batch(entry: &TrashEntry, anchor: &TrashEntry) -> bool {
 }
 
 /// How many entries could not be put back.
+///
+/// Items with no record of where they came from are counted rather than
+/// named: a batch trashed in one go leaves a record for its first item
+/// only, so naming the rest would print a line each.
 fn restore_entries(entries: &[&TrashEntry], verbose: bool) -> usize {
   let mut failures = 0;
+  let mut unplaced = 0;
   for entry in entries {
     match restore_entry(entry) {
       Ok(target) => {
@@ -283,11 +317,25 @@ fn restore_entries(entries: &[&TrashEntry], verbose: bool) -> usize {
         }
       }
       Err(e) => {
-        eprintln!("can: {}: {}", entry.name, e);
         failures += 1;
+        if entry.original_path.is_none() {
+          unplaced += 1;
+          continue;
+        }
+        eprintln!("can: {}: {}", entry.name, e);
       }
     }
   }
+
+  match unplaced {
+    0 => {}
+    1 => eprintln!("can: 1 item had no record of where it came from"),
+    many => eprintln!(
+      "can: {} items had no record of where they came from",
+      many
+    ),
+  }
+
   failures
 }
 
@@ -581,6 +629,17 @@ mod tests {
     }
   }
 
+  /// An entry carrying an original location, the way the trash shows
+  /// one it can put back.
+  fn placed(
+    name: &str,
+    trashed_at: Option<SystemTime>,
+  ) -> TrashEntry {
+    let mut entry = stamped(name, trashed_at);
+    entry.original_path = Some(format!("/tmp/{}", name));
+    entry
+  }
+
   /// An entry carrying a recorded deletion date, the way Linux does.
   fn dated(
     name: &str,
@@ -687,5 +746,51 @@ mod tests {
   #[test]
   fn a_stamp_needs_a_time_from_somewhere() {
     assert_eq!(deletion_stamp(&stamped("a", None)), None);
+  }
+
+  #[test]
+  fn undo_takes_a_batch_it_can_place() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries =
+      [&placed("a", Some(base)), &placed("b", Some(base))];
+
+    assert_eq!(undo_refusal(&entries), None);
+  }
+
+  #[test]
+  fn undo_refuses_a_batch_it_cannot_place() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries =
+      [&placed("a", Some(base)), &stamped("b", Some(base))];
+
+    assert_eq!(
+      undo_refusal(&entries).as_deref(),
+      Some("--undo put nothing back: 1 item has no record of where it came from")
+    );
+  }
+
+  #[test]
+  fn undo_says_how_many_it_cannot_place() {
+    let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let entries = [
+      &placed("a", Some(base)),
+      &stamped("b", Some(base)),
+      &stamped("c", Some(base)),
+    ];
+
+    assert_eq!(
+      undo_refusal(&entries).as_deref(),
+      Some("--undo put nothing back: 2 items have no record of where they came from")
+    );
+  }
+
+  #[test]
+  fn items_with_no_record_of_where_they_came_from_all_count() {
+    // A batch trashed in one go keeps a record for one item only, so
+    // the rest fail together and the count is what `--undo` reports.
+    let first = stamped("a", None);
+    let second = stamped("b", None);
+
+    assert_eq!(restore_entries(&[&first, &second], false), 2);
   }
 }

@@ -162,7 +162,10 @@ fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
 /// The system trash command, added in macOS 15. It goes through the
 /// same path as `FileManager.trashItem`, which records where the item
 /// came from so Finder's "Put Back" works — but only for the first
-/// item of a batch, so it gets fed one path at a time.
+/// item it is given. So it is fed the whole batch and moves it in one
+/// pass, which leaves a record for the batch's first item only;
+/// `--undo` refuses such a batch rather than put back the one item the
+/// record covers.
 const TRASH_BIN: &str = "/usr/bin/trash";
 
 pub fn move_file_to_trash(files: &[String]) {
@@ -173,15 +176,14 @@ pub fn move_file_to_trash(files: &[String]) {
     );
   }
 
-  for file in files {
-    trash_with_command(file);
-  }
+  trash_with_command(files);
 }
 
-fn trash_with_command(file: &str) {
-  let output = match Command::new(TRASH_BIN).arg(file).output() {
+fn trash_with_command(files: &[String]) {
+  let names = files.join(", ");
+  let output = match Command::new(TRASH_BIN).args(files).output() {
     Ok(output) => output,
-    Err(e) => fail!("can: Failed to trash {}: {}", file, e),
+    Err(e) => fail!("can: Failed to trash {}: {}", names, e),
   };
 
   if output.status.success() {
@@ -190,9 +192,9 @@ fn trash_with_command(file: &str) {
 
   let stderr = from_utf8(&output.stderr).unwrap_or("").trim();
   if stderr.is_empty() {
-    fail!("can: Failed to trash {}", file);
+    fail!("can: Failed to trash {}", names);
   }
-  fail!("can: Failed to trash {}: {}", file, stderr);
+  fail!("can: Failed to trash {}: {}", names, stderr);
 }
 
 /// Empty the trash.
