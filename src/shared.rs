@@ -1,8 +1,8 @@
 use crate::fail;
 use crate::linux;
 use crate::macos;
-use chrono::{DateTime, Local};
 use filetime::FileTime;
+use jiff::ZonedDateTime;
 use std::env;
 use std::env::consts;
 use std::fs;
@@ -86,8 +86,8 @@ fn deletion_stamp(entry: &TrashEntry) -> Option<String> {
     return Some(date.clone());
   }
   let at = entry.trashed_at?;
-  let local: DateTime<Local> = at.into();
-  Some(local.format("%Y-%m-%dT%H:%M:%S").to_string())
+  let local = ZonedDateTime::try_from(at).ok()?;
+  Some(local.strftime("%Y-%m-%dT%H:%M:%S").to_string())
 }
 
 pub fn get_all_trash_paths() -> Vec<PathBuf> {
@@ -734,11 +734,11 @@ mod tests {
   fn a_stamp_falls_back_to_the_trash_time() {
     let at = UNIX_EPOCH + Duration::from_secs(1_000_000);
     let entry = stamped("a", Some(at));
-    let local: DateTime<Local> = at.into();
+    let local = ZonedDateTime::try_from(at).unwrap();
 
     assert_eq!(
       deletion_stamp(&entry),
-      Some(local.format("%Y-%m-%dT%H:%M:%S").to_string())
+      Some(local.strftime("%Y-%m-%dT%H:%M:%S").to_string())
     );
   }
 

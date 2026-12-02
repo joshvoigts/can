@@ -2,7 +2,7 @@ use crate::fail;
 use crate::shared::{
   copy_path, get_all_trash_paths, get_home_trash_path, TrashEntry,
 };
-use chrono::Local;
+use jiff::ZonedDateTime;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env::consts;
@@ -215,8 +215,9 @@ pub fn move_file_to_trash(files: &[String]) {
   // One stamp for the whole invocation, so every item of one `can`
   // command shares a DeletionDate and `--undo` can put the batch back
   // together no matter how long the trashing took.
-  let deletion_date =
-    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+  let deletion_date = ZonedDateTime::now()
+    .strftime("%Y-%m-%dT%H:%M:%S")
+    .to_string();
 
   for file_path in files {
     let source_path = Path::new(file_path);
