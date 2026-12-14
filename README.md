@@ -95,7 +95,14 @@ The first argument filters on the key (the item’s name inside the trash) or th
 
 ### Release Instructions
 
-    cargo build --release
-    cd ~/builds/release
-    tar -czf can-0.9.0-x86_64-apple-darwin.tar.gz can
-    shasum -a 256 can-0.9.0-x86_64-apple-darwin.tar.gz
+Run from the repo root. Each tarball holds a single `can` at its root, which is what the tap formula installs:
+
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    cargo build --release --target aarch64-apple-darwin
+    cargo build --release --target x86_64-apple-darwin
+    mkdir -p ~/builds/release
+    tar -czf ~/builds/release/can-0.9.0-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release can
+    tar -czf ~/builds/release/can-0.9.0-x86_64-apple-darwin.tar.gz -C target/x86_64-apple-darwin/release can
+    shasum -a 256 ~/builds/release/can-0.9.0-*.tar.gz
+
+Put each hash under the matching architecture block in `can.rb` in the `joshvoigts/can` tap.
