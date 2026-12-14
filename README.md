@@ -55,15 +55,15 @@ On macOS `can` only looks at `~/.Trash`. Items trashed from another volume go to
     $ can --restore "notes.txt 7.52.59 PM"
     $ can --undo
 
-`--restore` puts back the items you name, using the name each one has *inside* the trash, which is what `--list` prints. `--undo` puts back everything that went into the trash along with the most recent item, so `can a b c` followed by `can --undo` returns all three.
+`--restore` puts back the items you name, using the name each one has *inside* the trash, which is what `--list` prints. `--undo` puts back everything that went into the trash along with the most recent item, provided every item has a record of where it came from.
 
-On Linux `can` stamps every item of one invocation with the same deletion date, so a batch comes back together however long it took to trash. macOS records no such stamp, so there `--undo` falls back to grouping items trashed within a second of the newest; a long batch may come back in pieces.
+On Linux `can` stamps every item of one invocation with the same deletion date, so a batch comes back together however long it took to trash. macOS records no such stamp, so there `--undo` falls back to grouping items trashed within a second of the newest; a long batch may come back in pieces, and a batch trashed in one go is refused because only its first item has a record.
 
 Restoring never overwrites. If something now sits at the original path, or the original path’s folder is gone, that item stays in the trash and `can` exits non-zero. On macOS the item is moved back with the original name Finder recorded, but Finder’s put-back record is left behind, since rewriting a `.DS_Store` is out of scope; Finder will show the item in the trash until it refreshes.
 
-On macOS, `can` trashes through the system `/usr/bin/trash` command (macOS 15 and later), one path at a time: the underlying system call records where each item came from, so Put Back and `--restore` work straight away — but it does so only for the first item of a batch, which is why `can` never passes it more than one path. Earlier releases have no such command, and `can` stops rather than trashing an item that couldn’t be put back.
+On macOS, `can` trashes through the system `/usr/bin/trash` command (macOS 15 and later): the underlying system call records where each item came from, so Put Back and `--restore` work straight away — but it does so only for the first item of a batch, which is why `can` hands it the whole batch at once and `--undo` refuses any batch with an item it can’t place. Earlier macOS releases have no such command, and `can` stops rather than trashing an item that couldn’t be put back.
 
-Records are still lazy for items trashed by Finder itself, and names get reused, so a record read moments after a trash can be an older one for a different item that happened to have the same name. `can` only trusts a record when `.DS_Store` has been written since the item was trashed; when it hasn’t, `--list` shows `unknown` and restoring refuses rather than guessing. The trash time comes from the item’s change time, so changing its metadata after trashing — a permissions tweak, a new extended attribute — can make it look newer than its record and land it in `unknown` until Finder rewrites the store. Finder rewrites the store only when its own UI gets an event — switching spaces, opening the Trash — not on a timer and not in answer to an AppleScript request, so an item dragged to the Trash seconds ago may need the Trash opened in Finder before it can be put back.
+Records are still lazy for items trashed by Finder itself, and names get reused, so a record read moments after a trash can be an older one for a different item that happened to have the same name. `can` only trusts a record when `.DS_Store` has been written since the item was trashed; when it hasn’t, `--list` shows `unknown` and restoring refuses rather than guessing. The trash time comes from the filesystem’s “date added” — the time Finder’s Trash window shows — falling back to the item’s change time where the filesystem keeps no such field. The fallback is a proxy: changing an item’s metadata after trashing — a permissions tweak, a new extended attribute — moves it forward, which can make the item look newer than its record and land it in `unknown` until Finder rewrites the store. Finder rewrites the store only when its own UI gets an event — switching spaces, opening the Trash — not on a timer and not in answer to an AppleScript request, so an item dragged to the Trash seconds ago may need the Trash opened in Finder before it can be put back.
 
 ### Emptying
 
@@ -97,5 +97,5 @@ The first argument filters on the key (the item’s name inside the trash) or th
 
     cargo build --release
     cd ~/builds/release
-    tar -czf can-0.1.0-x86_64-apple-darwin.tar.gz can
-    shasum -a 256 can-0.1.0-x86_64-apple-darwin.tar.gz
+    tar -czf can-0.9.0-x86_64-apple-darwin.tar.gz can
+    shasum -a 256 can-0.9.0-x86_64-apple-darwin.tar.gz
