@@ -59,7 +59,12 @@ pub fn list(verbose: bool) {
   entries.sort_by(|a, b| a.name.cmp(&b.name));
 
   if entries.is_empty() {
-    println!("Trash is empty");
+    // An empty trash lists as nothing, as every other action stays
+    // quiet unless asked. `-v` says so outright, so the silence isn't
+    // mistaken for a `can` that read nothing and said nothing.
+    if verbose {
+      println!("Trash is empty");
+    }
     return;
   }
 

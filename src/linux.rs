@@ -112,7 +112,7 @@ pub fn empty_trash(verbose: bool) {
     eprintln!("Warning: Some items could not be removed from trash");
   }
 
-  if verbose || !had_errors {
+  if verbose {
     println!("Trash emptied");
   }
 }

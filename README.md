@@ -47,7 +47,7 @@ With no action, `can` trashes the files you name. A name that cannot be trashed 
     $ can --list
     $ can --list --verbose
 
-`--verbose` adds the deletion date and the original path of each item, or `unknown` where `can` can't say where it came from.
+`--verbose` adds the deletion date and the original path of each item, or `unknown` where `can` can't say where it came from. An empty trash lists nothing, the same as the other actions staying quiet; `--verbose` on an empty trash says `Trash is empty`.
 
 On macOS `can` only sees `~/.Trash`. Items trashed from another volume go to that volume's trash, where `--list`, `--restore` and `--undo` don't reach them.
 
