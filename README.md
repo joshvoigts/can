@@ -40,7 +40,7 @@ Short options cluster, so `can -vl` is `can --verbose --list`. Use `--` to trash
 
 The actions reject each other: `--list`, `--restore`, `--undo`, `--empty` and `--purge` are one at a time, and only `--restore` takes names, so `can -lE` and `can --undo notes.txt` are refused instead of one flag quietly winning. Nothing is touched when `can` refuses an argument.
 
-With no action, `can` trashes the files you name.
+With no action, `can` trashes the files you name. A name that cannot be trashed is reported and the rest carry on, as with `rm`; `can` exits non-zero if any of them failed.
 
 ### Listing
 

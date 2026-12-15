@@ -10,6 +10,8 @@ What macOS records about a trashed item, and what that means for `can`. See [des
 
 On macOS `can` trashes through `/usr/bin/trash` (macOS 15 and later). It goes through the same path as `FileManager.trashItem`, so the underlying system call records where each item came from and Put Back and `--restore` work straight away — but it does so only for the first item of a batch, which is why `can` hands it the whole batch at once and `--undo` refuses any batch with an item it can't place. Earlier macOS releases have no such command, and `can` stops rather than trashing an item that couldn't be put back.
 
+The command refuses items inside a File Provider's folder with a permission error, even though Finder moves them: cloud storage services under `~/Library/CloudStorage` (Dropbox, OneDrive, Google Drive) and iCloud Drive under `~/Library/Mobile Documents`. When anything is still in place after the command runs, `can` hands Finder whatever is left: Finder moves it to `~/.Trash` and records where it came from, as it does for a drag to the Trash. A provider's own folder is never handed over, so a provider can't be trashed as a whole. The hand-off needs automation permission for Finder, the same permission `--empty` needs.
+
 ## Put-back records
 
 Finder keeps the original folder (`ptbL`) and original name (`ptbN`) of each item in `~/.Trash/.DS_Store`, keyed by the name the item has inside the trash. Both are written even when the name didn't change.

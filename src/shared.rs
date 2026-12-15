@@ -5,6 +5,8 @@ use filetime::FileTime;
 use jiff::ZonedDateTime;
 use std::env;
 use std::env::consts;
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Error, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -145,54 +147,92 @@ pub fn get_home_trash_path() -> PathBuf {
   }
 }
 
-pub fn move_files_to_trash(paths: &[String], verbose: bool) {
-  let mut to_delete: Vec<String> = Vec::new();
+/// How one item's trashing went.
+///
+/// Each platform is asked about a whole batch but reports failures per
+/// item, so the caller hears what became of every name it was given
+/// rather than stopping at the first one that would not go.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+  Trashed,
+  /// Why the item is still where it was.
+  Failed(String),
+}
 
-  // Validate all paths before processing
+pub fn move_files_to_trash(paths: &[OsString], verbose: bool) {
+  // Like `rm`, a name that cannot be trashed is reported and the rest
+  // carry on; the exit status is what says some of them failed.
+  let mut to_delete: Vec<PathBuf> = Vec::new();
+  let mut names: Vec<&OsStr> = Vec::new();
+  let mut failures = 0;
+
   for arg in paths {
-    let path = Path::new(&arg);
+    let path = Path::new(arg);
 
     if !path.exists() {
-      fail!("can: {}: No such file or directory", arg);
+      eprintln!("can: {}: No such file or directory", path.display());
+      failures += 1;
+      continue;
     }
 
-    // Canonicalize to resolve symlinks and relative components
+    // Canonicalize to resolve symlinks and relative components. The
+    // result stays a `PathBuf` all the way to the platform: a name
+    // that is not valid UTF-8 has to arrive as the bytes it is, and
+    // rendering it to text on the way would replace those bytes.
     match fs::canonicalize(path) {
-      Ok(abs_path) => to_delete.push(abs_path.display().to_string()),
-      Err(e) => fail!("can: {}: Canonicalize failed: {}", arg, e),
+      Ok(abs_path) => {
+        to_delete.push(abs_path);
+        names.push(arg.as_os_str());
+      }
+      Err(e) => {
+        eprintln!(
+          "can: {}: Canonicalize failed: {}",
+          path.display(),
+          e
+        );
+        failures += 1;
+      }
     }
   }
 
-  // Early exit if no valid files to delete
-  if to_delete.is_empty() {
-    if verbose {
-      println!("No valid files to delete");
+  if !to_delete.is_empty() {
+    let outcomes = match consts::OS {
+      "macos" => macos::move_file_to_trash(&to_delete),
+      "linux" => linux::move_file_to_trash(&to_delete),
+      _ => fail!("can: OS not supported"),
+    };
+
+    // The platform answered for `to_delete`, which was filled
+    // alongside `names`, so each outcome is reported against the name
+    // the user gave rather than the path a symlink resolved to.
+    for (name, outcome) in names.iter().zip(outcomes) {
+      match outcome {
+        Outcome::Trashed => {
+          if verbose {
+            println!("{}", name.display());
+          }
+        }
+        Outcome::Failed(reason) => {
+          eprintln!(
+            "can: Failed to trash {}: {}",
+            name.display(),
+            reason
+          );
+          failures += 1;
+        }
+      }
     }
-    process::exit(0);
   }
 
-  match consts::OS {
-    "macos" => {
-      macos::move_file_to_trash(&to_delete);
-    }
-    "linux" => {
-      linux::move_file_to_trash(&to_delete);
-    }
-    _ => fail!("can: OS not supported"),
+  if failures > 0 {
+    process::exit(1);
   }
-
-  if verbose {
-    for arg in paths {
-      println!("{}", arg);
-    }
-  }
-
   process::exit(0);
 }
 
 /// Put back the items the user named, matching the names the trash
 /// shows (`--list`) rather than the names they had originally.
-pub fn restore(names: &[String], verbose: bool) {
+pub fn restore(names: &[OsString], verbose: bool) {
   if names.is_empty() {
     fail!("can: --restore needs the name of something in the trash");
   }
@@ -202,10 +242,17 @@ pub fn restore(names: &[String], verbose: bool) {
   let mut failures = 0;
 
   for name in names {
-    let matches: Vec<&TrashEntry> =
-      entries.iter().filter(|entry| &entry.name == name).collect();
+    // What the trash calls an item is text on both platforms — Linux
+    // writes it into a `.trashinfo`, macOS reads it out of Finder's
+    // `.DS_Store` — so a name is looked up the way `--list` would
+    // print it, however it reached us.
+    let wanted_name = name.as_os_str().to_string_lossy();
+    let matches: Vec<&TrashEntry> = entries
+      .iter()
+      .filter(|entry| entry.name == wanted_name)
+      .collect();
     if matches.is_empty() {
-      eprintln!("can: {}: no such item in the trash", name);
+      eprintln!("can: {}: no such item in the trash", wanted_name);
       failures += 1;
     }
     wanted.extend(matches);
@@ -404,7 +451,8 @@ fn move_path(from: &Path, to: &Path) -> io::Result<()> {
   }
 }
 
-fn remove_path(path: &Path) -> io::Result<()> {
+/// Remove a file or a whole directory, whichever `path` is.
+pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
   if path.is_dir() {
     fs::remove_dir_all(path)
   } else {

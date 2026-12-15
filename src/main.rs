@@ -1,6 +1,7 @@
 use clap::{Arg, ArgAction, ArgGroup, Command};
 use shared::*;
 use std::env::consts;
+use std::ffi::OsString;
 use std::process;
 
 mod dsstore;
@@ -23,8 +24,8 @@ fn main() {
   let matches = command().get_matches();
 
   let verbose = matches.get_flag("verbose");
-  let files: Vec<String> = matches
-    .get_many::<String>("files")
+  let files: Vec<OsString> = matches
+    .get_many::<OsString>("files")
     .map(|values| values.cloned().collect())
     .unwrap_or_default();
 
@@ -112,6 +113,11 @@ fn command() -> Command {
         .value_name("file")
         .num_args(0..)
         .action(ArgAction::Append)
+        // Names arrive as raw bytes rather than as `String`: a file
+        // whose name is not valid UTF-8 is still a file the user can
+        // ask to trash, and the `String` parser would refuse the
+        // argument before `can` ever saw it.
+        .value_parser(clap::value_parser!(OsString))
         .help("Files to move to the trash"),
     );
 
@@ -127,15 +133,17 @@ mod tests {
   use super::command;
   use clap::error::ErrorKind;
   use clap::{ArgMatches, Error};
+  use std::ffi::OsStr;
+  use std::ffi::OsString;
 
   fn parse(args: &[&str]) -> Result<ArgMatches, Error> {
     command().try_get_matches_from(args)
   }
 
-  fn files(matches: &ArgMatches) -> Vec<String> {
+  fn files(matches: &ArgMatches) -> Vec<&OsStr> {
     matches
-      .get_many::<String>("files")
-      .map(|values| values.cloned().collect())
+      .get_many::<OsString>("files")
+      .map(|values| values.map(OsStr::new).collect())
       .unwrap_or_default()
   }
 
@@ -149,7 +157,21 @@ mod tests {
   #[test]
   fn names_collect_in_order() {
     let matches = parse(&["can", "a", "b"]).unwrap();
-    assert_eq!(files(&matches), ["a", "b"]);
+    assert_eq!(files(&matches), [OsStr::new("a"), OsStr::new("b")]);
+  }
+
+  #[test]
+  fn a_name_that_is_not_utf8_still_arrives() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw = OsStr::from_bytes(b"caf\xe9\xff.txt");
+    // Parsed straight from the bytes, the way the shell hands them
+    // over: `parse` takes `&str` and could not carry them.
+    let matches = command()
+      .try_get_matches_from([OsStr::new("can"), raw])
+      .unwrap();
+
+    assert_eq!(files(&matches), [raw]);
   }
 
   #[test]

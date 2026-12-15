@@ -1,10 +1,13 @@
 use crate::dsstore;
 use crate::fail;
+use crate::shared::Outcome;
 use crate::shared::TrashEntry;
+use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::process::{Command, Stdio};
 use std::str::from_utf8;
@@ -168,7 +171,7 @@ fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
 /// record covers.
 const TRASH_BIN: &str = "/usr/bin/trash";
 
-pub fn move_file_to_trash(files: &[String]) {
+pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
   if !Path::new(TRASH_BIN).exists() {
     fail!(
       "can: {} is missing; can needs macOS 15 or later",
@@ -176,25 +179,152 @@ pub fn move_file_to_trash(files: &[String]) {
     );
   }
 
-  trash_with_command(files);
+  trash_with_command(files)
 }
 
-fn trash_with_command(files: &[String]) {
-  let names = files.join(", ");
+/// Move the batch in one pass and say what became of each item.
+fn trash_with_command(files: &[PathBuf]) -> Vec<Outcome> {
+  // Nothing ran yet, so a spawn failure is the whole batch.
   let output = match Command::new(TRASH_BIN).args(files).output() {
     Ok(output) => output,
-    Err(e) => fail!("can: Failed to trash {}: {}", names, e),
+    Err(e) => {
+      let reason = e.to_string();
+      return files
+        .iter()
+        .map(|_| Outcome::Failed(reason.clone()))
+        .collect();
+    }
   };
 
   if output.status.success() {
-    return;
+    return files.iter().map(|_| Outcome::Trashed).collect();
   }
 
   let stderr = from_utf8(&output.stderr).unwrap_or("").trim();
-  if stderr.is_empty() {
-    fail!("can: Failed to trash {}", names);
+  let mut reason = stderr.to_string();
+
+  // The command refuses items in a File Provider's folder with a
+  // permission error, while still trashing the rest of the batch.
+  // Whatever is left is handed to Finder instead.
+  let leftovers: Vec<PathBuf> = files
+    .iter()
+    .filter(|file| still_there(file))
+    .cloned()
+    .collect();
+
+  if let Some(home) = env::var_os("HOME") {
+    // The leftover paths are canonical, so the roots have to be too:
+    // a home reached through a symlink would never match otherwise,
+    // and the miss would be silent.
+    let given = Path::new(&home).to_path_buf();
+    let home = fs::canonicalize(&home).unwrap_or(given);
+    let cloud: Vec<PathBuf> = leftovers
+      .iter()
+      .filter(|file| in_file_provider_domain(file, &home))
+      .cloned()
+      .collect();
+
+    if !cloud.is_empty() {
+      // Finder can fail partway, having trashed some of them already,
+      // so its error only explains what is still in place.
+      if let Err(e) = trash_with_finder(&cloud) {
+        reason = e;
+      }
+    }
   }
-  fail!("can: Failed to trash {}: {}", names, stderr);
+
+  // `trash` and Finder both answer for the batch rather than per item,
+  // and either can end unhappy without having said why.
+  if reason.is_empty() {
+    reason = "no reason was given".to_string();
+  }
+
+  // What became of each item is read off the filesystem rather than
+  // tracked: neither command answers per item, and an item is trashed
+  // exactly when it is no longer where it was.
+  files
+    .iter()
+    .map(|file| {
+      if still_there(file) {
+        Outcome::Failed(reason.clone())
+      } else {
+        Outcome::Trashed
+      }
+    })
+    .collect()
+}
+
+/// Whether the item is still where it was: a trashed item is gone
+/// from there, and a dangling symlink still counts as there.
+fn still_there(path: &Path) -> bool {
+  match fs::symlink_metadata(path) {
+    Ok(_) => true,
+    Err(e) => e.kind() != ErrorKind::NotFound,
+  }
+}
+
+/// Whether `path` sits inside a File Provider's folder, the place
+/// macOS hands items to a File Provider extension. `NSFileManager`
+/// refuses to trash those with a permission error, while Finder moves
+/// them to `~/.Trash` and records where they came from.
+///
+/// A provider's own folder is excluded: trashing one of those through
+/// Finder would remove the whole provider rather than an item in it.
+/// Cloud services nest a folder of their own under `CloudStorage`, so
+/// a provider is a level down and an item two; iCloud Drive's folder
+/// *is* the provider, so its items are one level down.
+fn in_file_provider_domain(path: &Path, home: &Path) -> bool {
+  let library = home.join("Library");
+  let cloud_storage = library.join("CloudStorage");
+  let icloud =
+    library.join("Mobile Documents").join("com~apple~CloudDocs");
+
+  let inside = |root: &Path, depth: usize| {
+    path
+      .strip_prefix(root)
+      .is_ok_and(|within| within.components().count() >= depth)
+  };
+
+  inside(&cloud_storage, 2) || inside(&icloud, 1)
+}
+
+/// Ask Finder to move the items to the trash, so the system records
+/// where each came from as it does for a drag to the Trash.
+///
+/// The paths go in as arguments rather than into the script, so names
+/// holding quotes, backslashes or a pipe need no escaping. They are
+/// absolute, so none can be mistaken for an option and no `--` is
+/// needed to say where the options end.
+fn trash_with_finder(paths: &[PathBuf]) -> Result<(), String> {
+  const SCRIPT: &str = r#"
+on run argv
+  repeat with i from 1 to count of argv
+    -- Convert outside the tell block: inside it Finder resolves
+    -- `POSIX file` itself and fails with -1728.
+    set trashItem to POSIX file (item i of argv)
+    tell application "Finder"
+      delete trashItem
+    end tell
+  end repeat
+end run
+"#;
+
+  run_applescript(SCRIPT, &finder_paths(paths)).map(|_| ())
+}
+
+/// The paths Finder can be told about, as the arguments to hand
+/// `osascript`.
+///
+/// They reach AppleScript as text, and text cannot hold a name that
+/// is not valid UTF-8. Such an item is left out rather than sent under
+/// a rendering of its name, which would name some other item or none
+/// at all; the caller finds it still where it was and reports it.
+fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
+  paths
+    .iter()
+    .map(|path| path.as_os_str())
+    .filter(|path| path.to_str().is_some())
+    .collect()
 }
 
 /// Empty the trash.
@@ -209,8 +339,9 @@ fn trash_with_command(files: &[String]) {
 /// written since the item was trashed, and the items they describe are
 /// gone.
 pub fn empty_trash(verbose: bool) {
-  let as_cmd = "tell application \"Finder\" to empty trash";
-  if let Err(e) = run_applescript(as_cmd.to_string()) {
+  if let Err(e) =
+    run_applescript("tell application \"Finder\" to empty trash", &[])
+  {
     fail!("can: Failed to empty the trash: {}", e);
   }
 
@@ -314,9 +445,17 @@ fn finder_running() -> bool {
     .unwrap_or(false)
 }
 
-fn run_applescript(as_cmd: String) -> Result<String, String> {
+/// Run a script through `osascript`, passing `args` to its `run`
+/// handler. Anything on stderr means the script itself failed, since
+/// `osascript` reports errors there and nothing else.
+fn run_applescript(
+  script: &str,
+  args: &[&OsStr],
+) -> Result<String, String> {
   let output = Command::new("osascript")
-    .args(["-e", &as_cmd])
+    .arg("-e")
+    .arg(script)
+    .args(args)
     .output()
     .map_err(|e| e.to_string())?;
 
@@ -511,5 +650,113 @@ mod tests {
     assert_eq!(trashed_at(&gone), None);
 
     fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn an_item_in_a_file_provider_folder_is_in_its_domain() {
+    let home = Path::new("/Users/josh");
+
+    assert!(in_file_provider_domain(
+      Path::new("/Users/josh/Library/CloudStorage/Dropbox/a.pdf"),
+      home
+    ));
+    assert!(in_file_provider_domain(
+      Path::new("/Users/josh/Library/CloudStorage/Dropbox/sub/a.pdf"),
+      home
+    ));
+  }
+
+  #[test]
+  fn an_item_in_icloud_drive_is_in_its_domain() {
+    let home = Path::new("/Users/josh");
+    let icloud =
+      "/Users/josh/Library/Mobile Documents/com~apple~CloudDocs";
+
+    // iCloud Drive's folder is the provider itself, so an item in it
+    // is one level down rather than two.
+    assert!(in_file_provider_domain(
+      Path::new(&format!("{icloud}/a.pdf")),
+      home
+    ));
+    assert!(in_file_provider_domain(
+      Path::new(&format!("{icloud}/sub/a.pdf")),
+      home
+    ));
+  }
+
+  #[test]
+  fn a_file_provider_folder_is_not_an_item_in_it() {
+    let home = Path::new("/Users/josh");
+
+    assert!(!in_file_provider_domain(
+      Path::new("/Users/josh/Library/CloudStorage/Dropbox"),
+      home
+    ));
+    assert!(!in_file_provider_domain(
+      Path::new("/Users/josh/Library/CloudStorage"),
+      home
+    ));
+    assert!(!in_file_provider_domain(
+      Path::new(
+        "/Users/josh/Library/Mobile Documents/com~apple~CloudDocs"
+      ),
+      home
+    ));
+    assert!(!in_file_provider_domain(
+      Path::new("/Users/josh/Library/Mobile Documents"),
+      home
+    ));
+    assert!(!in_file_provider_domain(
+      Path::new("/Users/josh/Documents/a.pdf"),
+      home
+    ));
+  }
+
+  #[test]
+  fn a_dangling_symlink_still_sits_where_it_was() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("still-there");
+    let link = dir.join("gone.txt");
+    symlink(dir.join("missing"), &link).unwrap();
+
+    assert!(still_there(&link));
+
+    fs::remove_file(&link).unwrap();
+    assert!(!still_there(&link));
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// A name built from bytes that are not a UTF-8 string.
+  fn raw_name(bytes: &[u8]) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut name = OsString::new();
+    name.push(OsStr::from_bytes(bytes));
+    name.into()
+  }
+
+  #[test]
+  fn a_name_finder_cannot_be_told_about_is_left_out() {
+    let paths = [
+      PathBuf::from("/Users/josh/a.pdf"),
+      raw_name(b"/Users/josh/caf\xff\xe9.pdf"),
+    ];
+
+    assert_eq!(
+      finder_paths(&paths),
+      [OsStr::new("/Users/josh/a.pdf")]
+    );
+  }
+
+  #[test]
+  fn a_valid_name_is_handed_to_finder_whole() {
+    let paths = [PathBuf::from("/Users/josh/Hüttenkäse.pdf")];
+
+    assert_eq!(
+      finder_paths(&paths),
+      [OsStr::new("/Users/josh/Hüttenkäse.pdf")]
+    );
   }
 }

@@ -1,7 +1,9 @@
-use crate::fail;
-use crate::shared::{
-  copy_path, get_all_trash_paths, get_home_trash_path, TrashEntry,
-};
+use crate::shared::copy_path;
+use crate::shared::get_all_trash_paths;
+use crate::shared::get_home_trash_path;
+use crate::shared::remove_path;
+use crate::shared::Outcome;
+use crate::shared::TrashEntry;
 use jiff::ZonedDateTime;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -10,7 +12,6 @@ use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::SystemTime;
 use urlencoding::{decode, encode};
 
@@ -211,7 +212,7 @@ fn get_current_uid() -> u32 {
   unsafe { libc::getuid() }
 }
 
-pub fn move_file_to_trash(files: &[String]) {
+pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
   // One stamp for the whole invocation, so every item of one `can`
   // command shares a DeletionDate and `--undo` can put the batch back
   // together no matter how long the trashing took.
@@ -219,107 +220,107 @@ pub fn move_file_to_trash(files: &[String]) {
     .strftime("%Y-%m-%dT%H:%M:%S")
     .to_string();
 
-  for file_path in files {
-    let source_path = Path::new(file_path);
-
-    // Determine which trash directory to use
-    let trash_path = match get_trash_path_for_file(source_path) {
-      Some(path) => path,
-      None => {
-        fail!("can: Could not determine trash path for {}", file_path)
-      }
-    };
-
-    // Create trash directories if they don't exist
-    create_trash_directories(&trash_path);
-
-    let files_dir = trash_path.join("files");
-    let info_dir = trash_path.join("info");
-
-    let file_name = source_path
-      .file_name()
-      .map(|s| s.to_string_lossy().to_string())
-      .unwrap_or_else(|| {
-        fail!("can: Invalid file path for {}", file_path);
-      });
-
-    // Find unique name, checking both files/ and info/ directories
-    let dest_name =
-      find_unique_name(&files_dir, &info_dir, &file_name);
-    let dest_path = files_dir.join(&dest_name);
-    let info_path = info_dir.join(format!("{}.trashinfo", dest_name));
-
-    // Ensure no name collision before we touch the filesystem
-    if info_path.exists() || dest_path.exists() {
-      fail!("can: Trash collision for {}", file_path);
-    }
-
-    // Move the file (or copy+remove on cross-fs rename failure)
-    let move_res = fs::rename(source_path, &dest_path);
-    if let Err(_rename_err) = move_res {
-      // Cross‑filesystem: copy then delete the original
-      if let Err(e) = copy_path(source_path, &dest_path) {
-        fail!("can: Failed to move {} to trash: {}", file_path, e);
-      }
-      let remove_res = if source_path.is_dir() {
-        fs::remove_dir_all(source_path)
-      } else {
-        fs::remove_file(source_path)
-      };
-      if let Err(e) = remove_res {
-        // Cleanup the partially copied file/directory
-        let _ = if dest_path.is_dir() {
-          fs::remove_dir_all(&dest_path)
-        } else {
-          fs::remove_file(&dest_path)
-        };
-        fail!(
-          "can: Failed to remove original path {}: {}",
-          file_path,
-          e
-        );
-      }
-    }
-
-    // Create .trashinfo file atomically after move succeeds
-    if let Err(err) = create_atomic_trashinfo(
-      &info_path,
-      source_path,
-      &trash_path,
-      &deletion_date,
-    ) {
-      // If we cannot write the metadata, roll back the moved file
-      let _ = if dest_path.is_dir() {
-        fs::remove_dir_all(&dest_path)
-      } else {
-        fs::remove_file(&dest_path)
-      };
-      fail!("can: Failed to create trashinfo: {}", err);
-    }
-
-    // Update directory‑sizes cache for moved directories
-    if source_path.is_dir() {
-      update_directorysizes_cache(&trash_path, &dest_name);
-    }
-  }
+  files
+    .iter()
+    .map(|source_path| trash_one(source_path, &deletion_date))
+    .collect()
 }
 
-fn create_trash_directories(trash_path: &Path) {
+/// Trash one item and say how it went.
+///
+/// Every refusal is a returned reason rather than an exit, so one item
+/// that will not go leaves the rest of the batch alone.
+fn trash_one(source_path: &Path, deletion_date: &str) -> Outcome {
+  // The trash records where an item came from as text: the spec has
+  // `.trashinfo`'s `Path=` hold a URI, and every reader decodes it as
+  // UTF-8. A name that is not valid UTF-8 therefore cannot be
+  // recorded, which means the item could never be put back — so refuse
+  // it rather than trash it under a record that lies about it.
+  if source_path.to_str().is_none() {
+    return Outcome::Failed("its name is not valid UTF-8".into());
+  }
+
+  let Some(trash_path) = get_trash_path_for_file(source_path) else {
+    return Outcome::Failed("no trash directory for it".into());
+  };
+
+  if let Err(e) = create_trash_directories(&trash_path) {
+    return Outcome::Failed(format!("could not make a trash: {e}"));
+  }
+
   let files_dir = trash_path.join("files");
   let info_dir = trash_path.join("info");
 
-  if !trash_path.exists() {
-    fs::create_dir_all(trash_path)
-      .expect("Failed to create trash directory");
+  // The whole path was checked as UTF-8 above, so its last component
+  // is too and needs no lossy rendering.
+  let Some(file_name) =
+    source_path.file_name().and_then(|name| name.to_str())
+  else {
+    return Outcome::Failed("it has no file name".into());
+  };
+
+  // Find unique name, checking both files/ and info/ directories
+  let dest_name = find_unique_name(&files_dir, &info_dir, file_name);
+  let dest_path = files_dir.join(&dest_name);
+  let info_path = info_dir.join(format!("{}.trashinfo", dest_name));
+
+  // Ensure no name collision before we touch the filesystem
+  if info_path.exists() || dest_path.exists() {
+    return Outcome::Failed("a name in the trash is taken".into());
   }
-  if !files_dir.exists() {
-    fs::create_dir_all(&files_dir)
-      .expect("Failed to create trash files directory");
+
+  if let Err(e) = move_into_trash(source_path, &dest_path) {
+    return Outcome::Failed(format!("could not move it in: {e}"));
   }
-  if !info_dir.exists() {
-    fs::create_dir_all(&info_dir)
-      .expect("Failed to create trash info directory");
+
+  // Create .trashinfo file atomically after move succeeds
+  if let Err(err) = create_atomic_trashinfo(
+    &info_path,
+    source_path,
+    &trash_path,
+    deletion_date,
+  ) {
+    // If we cannot write the metadata, roll back the moved file
+    let _ = remove_path(&dest_path);
+    return Outcome::Failed(format!("could not record it: {err}"));
   }
+
+  // Update directory‑sizes cache for moved directories
+  if source_path.is_dir() {
+    update_directorysizes_cache(&trash_path, &dest_name);
+  }
+
+  Outcome::Trashed
+}
+
+/// Move an item into the trash, copying instead of renaming when the
+/// two sit on different filesystems, which a rename cannot cross.
+fn move_into_trash(source: &Path, dest: &Path) -> io::Result<()> {
+  if fs::rename(source, dest).is_ok() {
+    return Ok(());
+  }
+
+  copy_path(source, dest)?;
+
+  // The copy is in the trash, so the original has to go; failing that
+  // the copy comes back out rather than leave the item in both places.
+  let removed = if source.is_dir() {
+    fs::remove_dir_all(source)
+  } else {
+    fs::remove_file(source)
+  };
+  if let Err(e) = removed {
+    let _ = remove_path(dest);
+    return Err(e);
+  }
+
+  Ok(())
+}
+
+fn create_trash_directories(trash_path: &Path) -> io::Result<()> {
+  fs::create_dir_all(trash_path.join("files"))?;
+  fs::create_dir_all(trash_path.join("info"))?;
+  Ok(())
 }
 
 fn find_unique_name(
@@ -625,4 +626,80 @@ fn entry_from_paths(
     deletion_date,
     trashed_at,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::ffi::OsStr;
+  use std::os::unix::ffi::OsStrExt;
+
+  /// A scratch directory under the system temp dir.
+  fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "can-{}-{}",
+      tag,
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // macOS rewrites /var to /private/var, so only ever compare the
+    // canonical spelling.
+    fs::canonicalize(&dir).unwrap()
+  }
+
+  /// Refusing an item is what keeps one bad name from costing the rest
+  /// of the batch, so this is also the test that trashing answers
+  /// rather than exits: an earlier version called `fail!` here, which
+  /// would have ended the whole test run instead of returning a reason.
+  ///
+  /// The refusal happens before the filesystem is touched, so the item
+  /// need not exist and the test needs no trash directory of its own.
+  #[test]
+  fn a_name_the_trash_cannot_record_is_refused() {
+    let source = PathBuf::from(OsStr::from_bytes(b"caf\xff\xe9.txt"));
+
+    match trash_one(&source, "2026-01-01T00:00:00") {
+      Outcome::Failed(reason) => {
+        assert!(reason.contains("not valid UTF-8"), "{}", reason);
+      }
+      Outcome::Trashed => {
+        panic!("trashed an item the record could not describe")
+      }
+    }
+  }
+
+  #[test]
+  fn moving_an_item_into_the_trash_renames_it() {
+    let dir = scratch("moved");
+    let source = dir.join("a.txt");
+    fs::write(&source, "contents").unwrap();
+    let dest = dir.join("b.txt");
+
+    move_into_trash(&source, &dest).unwrap();
+
+    assert!(!source.exists(), "the original is still there");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "contents");
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn moving_a_directory_into_the_trash_keeps_its_contents() {
+    let dir = scratch("moved-dir");
+    let source = dir.join("folder");
+    fs::create_dir_all(source.join("inside")).unwrap();
+    fs::write(source.join("inside/a.txt"), "contents").unwrap();
+    let dest = dir.join("folder-trashed");
+
+    move_into_trash(&source, &dest).unwrap();
+
+    assert!(!source.exists(), "the original is still there");
+    assert_eq!(
+      fs::read_to_string(dest.join("inside/a.txt")).unwrap(),
+      "contents"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
 }
