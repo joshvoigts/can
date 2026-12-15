@@ -83,14 +83,15 @@ If something survives the emptying — locked, or owned by another user — `can
 
 ## Release Instructions
 
-Run from the repo root. Each tarball holds a single `can` at its root, which is what the tap formula installs:
+Run from the repo root. Each tarball holds a single `can` at its root, which is what the tap formula installs. Derive the version from `Cargo.toml` so the names can't drift from it:
 
+    version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
     cargo build --release --target aarch64-apple-darwin
     cargo build --release --target x86_64-apple-darwin
     mkdir -p ~/builds/release
-    tar -czf ~/builds/release/can-0.9.0-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release can
-    tar -czf ~/builds/release/can-0.9.0-x86_64-apple-darwin.tar.gz -C target/x86_64-apple-darwin/release can
-    shasum -a 256 ~/builds/release/can-0.9.0-*.tar.gz
+    tar -czf ~/builds/release/can-$version-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release can
+    tar -czf ~/builds/release/can-$version-x86_64-apple-darwin.tar.gz -C target/x86_64-apple-darwin/release can
+    shasum -a 256 ~/builds/release/can-$version-*.tar.gz
 
-Put each hash under the matching architecture block in `can.rb` in the `joshvoigts/can` tap.
+Tag the release `v$version` and check the asset names on it match the formula's URLs before publishing. Then put each hash under the matching architecture block in `can.rb` in the `joshvoigts/can` tap, and bump its `version`.
