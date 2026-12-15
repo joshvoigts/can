@@ -8,6 +8,8 @@ The actions are one clap group, so `--list`, `--restore`, `--undo`, `--empty` an
 
 The same instinct runs through the rest of `can`: an argument `can` refuses leaves the filesystem untouched, and an item it can't place is left in the trash rather than put back somewhere guessed at.
 
+It cuts both ways, though. Finder refuses to empty a trash that already holds nothing, and `can` does not call that a failure — but only because it can read `~/.Trash` and show nothing is left in it. A refusal it cannot check is still a refusal.
+
 ## Restoring never overwrites
 
 `restore_entry` refuses when the original path is taken, and refuses when the original path's folder is gone rather than let a cross-filesystem copy recreate it — that would not be putting the item back. Only a `NotFound` from `symlink_metadata` counts as free, because `Path::exists` follows symlinks and a dangling one would read as free while the move silently replaced it.

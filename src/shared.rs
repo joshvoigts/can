@@ -36,7 +36,7 @@ pub(crate) struct TrashEntry {
 
 pub fn empty(verbose: bool) {
   match consts::OS {
-    "macos" => macos::empty_trash(verbose),
+    "macos" => macos::empty_trash(&get_home_trash_path(), verbose),
     "linux" => linux::empty_trash(verbose),
     _ => fail!("can: OS not supported"),
   }

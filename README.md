@@ -66,7 +66,7 @@ On macOS the item comes back with the name Finder recorded, but Finder's put-bac
 
     $ can --empty
 
-On macOS `can` asks Finder to empty the trash, which clears every volume's trash rather than just `~/.Trash` and copes with locked files.
+On macOS `can` asks Finder to empty the trash, which clears every volume's trash rather than just `~/.Trash` and copes with locked files. An already-empty trash is not an error.
 
 ### Purging
 

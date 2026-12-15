@@ -327,10 +327,20 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
     .collect()
 }
 
+/// Finder's refusal of a request to empty a trash that holds nothing.
+/// It would put up a dialog, and a script cannot answer one, so the
+/// request comes back as an error rather than as a no-op.
+const NOTHING_TO_EMPTY: &str = "(-128)";
+
 /// Empty the trash.
 ///
 /// Finder does the emptying: it clears every volume's trash, not just
 /// this one, and copes with locked files.
+///
+/// A trash that already holds nothing is not a failure. `--empty` and
+/// `--purge` both run again over a trash the last run left clean, and
+/// Finder refuses that rather than doing nothing, so the refusal is
+/// only a failure once something is known to be left behind.
 ///
 /// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
 /// left alone. Deleting it doesn't stick: Finder holds it in memory
@@ -338,16 +348,29 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
 /// return. They are also harmless — `get_entries` only trusts a record
 /// written since the item was trashed, and the items they describe are
 /// gone.
-pub fn empty_trash(verbose: bool) {
-  if let Err(e) =
+pub fn empty_trash(trash_path: &Path, verbose: bool) {
+  if let Err(reason) =
     run_applescript("tell application \"Finder\" to empty trash", &[])
   {
-    fail!("can: Failed to empty the trash: {}", e);
+    if !nothing_to_empty(&reason, has_items(trash_path)) {
+      fail!("can: Failed to empty the trash: {}", reason);
+    }
   }
 
   if verbose {
     println!("Trash emptied");
   }
+}
+
+/// Whether Finder's refusal means the trash held nothing rather than
+/// that something would not go.
+///
+/// Only that one refusal is read as "nothing to empty", and only when
+/// the trash can be read and holds nothing but its own store. A trash
+/// that cannot be read counts as one that holds something: assuming
+/// otherwise would swallow a refusal that mattered.
+fn nothing_to_empty(reason: &str, left: io::Result<bool>) -> bool {
+  reason.contains(NOTHING_TO_EMPTY) && left.is_ok_and(|left| !left)
 }
 
 /// Empty the trash and then remove the put-back store for good, so the
@@ -361,7 +384,7 @@ pub fn empty_trash(verbose: bool) {
 /// can't undo the removal. launchd starts Finder again on its own, and
 /// the store it builds then is empty.
 pub fn purge(trash_path: &Path, verbose: bool) {
-  empty_trash(verbose);
+  empty_trash(trash_path, verbose);
 
   // Finder says it emptied the trash even when something in it
   // survives — locked, or owned by someone else — and that item's
@@ -552,6 +575,40 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
 
     assert!(result.is_err());
+  }
+
+  /// What Finder says when it refuses to empty a trash that holds
+  /// nothing, exactly as `osascript` reports it.
+  const REFUSED: &str =
+    "29:40: execution error: Finder got an error: \
+                         The operation can’t be completed. (-128)";
+
+  #[test]
+  fn a_refusal_over_an_empty_trash_is_not_a_failure() {
+    assert!(nothing_to_empty(REFUSED, Ok(false)));
+  }
+
+  #[test]
+  fn a_refusal_with_items_still_in_the_trash_is_a_failure() {
+    assert!(!nothing_to_empty(REFUSED, Ok(true)));
+  }
+
+  #[test]
+  fn a_refusal_that_cannot_be_checked_is_a_failure() {
+    use std::io::Error;
+
+    let unreadable = Err(Error::other("permission denied"));
+    assert!(!nothing_to_empty(REFUSED, unreadable));
+  }
+
+  #[test]
+  fn any_other_refusal_is_a_failure() {
+    // Automation permission denied, and the trash empty: `can` was
+    // never allowed to empty it, so saying it did would be a lie.
+    let denied =
+      "29:40: execution error: Not authorized to send Apple events \
+       to Finder. (-1743)";
+    assert!(!nothing_to_empty(denied, Ok(false)));
   }
 
   /// How stale a timestamp taken just now may look and still count.

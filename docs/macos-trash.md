@@ -44,6 +44,8 @@ Getting the added time needs a `getattrlist` call, since `stat` carries no such 
 
 `--empty` asks Finder to empty the trash, because Finder clears every volume's trash rather than just `~/.Trash`, and copes with locked files.
 
+Finder refuses that request when the trash already holds nothing — it would put up a dialog, and a script cannot answer one — and reports the refusal as error -128 rather than as a no-op. Since `--empty` and `--purge` both run again over a trash the last run left clean, `can` reads the refusal as "nothing to empty" only when it can read `~/.Trash` and finds nothing in it but the store. Any other refusal, and any refusal it cannot check, is still a failure.
+
 `~/.Trash/.DS_Store` is Finder's file and emptying leaves it alone. It keeps the name and original folder of every item ever trashed, long after the file itself is gone, and deleting it doesn't help on its own: Finder holds the store in memory and writes its copy straight back on its next UI event.
 
 ## Purging
