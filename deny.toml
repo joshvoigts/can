@@ -1,0 +1,38 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+unused-allowed-license = "allow"
+confidence-threshold = 0.8
+
+# jlint is AGPL-3.0-only, and it is the one copyleft crate in the tree.
+# It runs only inside `xtask`, a build tool that is never shipped or
+# linked into `can`, so its license does not reach the distributed
+# binary. The exception names it so the rest of the tree stays
+# permissive.
+[[licenses.exceptions]]
+allow = ["AGPL-3.0-only"]
+name = "jlint"
+
+[bans]
+# Duplicates arrive through clap's Windows dependencies; allow rather
+# than pin. Check `cargo tree -d` before adding a duplicate of our own.
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

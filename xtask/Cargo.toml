@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+description = "Build tooling for can"
+license = "MIT"
+publish = false
+
+[dependencies]
+jlint = "0.8.0"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+test = false

@@ -1,0 +1,7 @@
+[dev]
+host = "edwin"
+remote_build_dir = "$HOME/build"
+prebuild = ["jlint"]
+
+[commands]
+ci = ["lint", "test --workspace -q"]
