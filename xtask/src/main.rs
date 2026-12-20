@@ -1,34 +1,40 @@
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Run a cargo plugin subcommand, returning true on success.
-/// If the plugin binary is not installed, print a notice and skip so the
-/// gate still takes effect on hosts where the plugin is present.
-fn run_plugin(name: &str, args: &[&str]) -> bool {
+/// A missing plugin fails the gate: skipping it would let a host without
+/// the plugin report a clean run.
+fn run_plugin(root: &Path, name: &str, args: &[&str]) -> bool {
   let installed = Command::new("cargo")
     .args([name, "--version"])
+    .current_dir(root)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
     .status()
     .expect("failed to run cargo")
     .success();
   if !installed {
     eprintln!(
-      "cargo {name} not installed; skipping (cargo install cargo-{name} --locked)"
+      "cargo {name} is required; install it with cargo install cargo-{name} --locked"
     );
-    return true;
+    return false;
   }
 
   let mut cmd = Command::new("cargo");
   cmd.arg(name);
-  for a in args {
-    cmd.arg(a);
-  }
+  cmd.args(args);
+  cmd.current_dir(root);
   cmd.status().expect("failed to run cargo").success()
 }
 
 fn main() {
-  let mut failed = jlint::lint(Path::new(".")).errors > 0;
+  let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .parent()
+    .expect("xtask lives at the workspace root's child");
+  let mut failed = jlint::lint(root).errors > 0;
 
   if !run_plugin(
+    root,
     "clippy",
     &[
       "--workspace",
@@ -42,6 +48,7 @@ fn main() {
     failed = true;
   }
   if !run_plugin(
+    root,
     "deny",
     &["--workspace", "--locked", "check", "--hide-inclusion-graph"],
   ) {

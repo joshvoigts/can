@@ -194,7 +194,7 @@ pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
           .as_deref()
           .is_some_and(|home| in_file_provider_domain(file, home));
         if in_provider {
-          cloud.push(index);
+          cloud.push((index, reason.clone()));
         }
         outcomes.push(Outcome::Failed(reason));
       }
@@ -206,16 +206,18 @@ pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
   }
 
   // Finder can fail partway, having trashed some of them already, so
-  // its error only explains what is still in place.
-  let paths: Vec<PathBuf> =
-    cloud.iter().map(|&index| files[index].clone()).collect();
-  let reason = trash_with_finder(&paths)
-    .err()
-    .unwrap_or_else(|| "no reason was given".to_string());
+  // its error only explains what is still in place. When it reports no
+  // error, an item it left behind keeps the reason the system call
+  // gave.
+  let paths: Vec<PathBuf> = cloud
+    .iter()
+    .map(|&(index, _)| files[index].clone())
+    .collect();
+  let finder_error = trash_with_finder(&paths).err();
 
-  for index in cloud {
+  for (index, reason) in cloud {
     outcomes[index] = if still_there(&files[index]) {
-      Outcome::Failed(reason.clone())
+      Outcome::Failed(finder_error.clone().unwrap_or(reason))
     } else {
       Outcome::Trashed
     };
