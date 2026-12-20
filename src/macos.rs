@@ -2,6 +2,10 @@ use crate::dsstore;
 use crate::fail;
 use crate::shared::Outcome;
 use crate::shared::TrashEntry;
+#[cfg(target_os = "macos")]
+use objc2::rc::{autoreleasepool, Retained};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSFileManager, NSURL};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -162,96 +166,113 @@ fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
   UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
-/// The system trash command, added in macOS 15. It goes through the
-/// same path as `FileManager.trashItem`, which records where the item
-/// came from so Finder's "Put Back" works — but only for the first
-/// item it is given. So it is fed the whole batch and moves it in one
-/// pass, which leaves a record for the batch's first item only;
-/// `--undo` refuses such a batch rather than put back the one item the
-/// record covers.
-const TRASH_BIN: &str = "/usr/bin/trash";
-
+/// Move the batch to the trash through `NSFileManager`, one item at a
+/// time.
+///
+/// `trashItemAtURL` is the call behind `/usr/bin/trash`: items land
+/// in their own volume's trash and the first item of a batch gets the
+/// put-back record Finder's "Put Back" needs. That record is the
+/// platform's limit — `trashItemAtURL` keeps a record for only the
+/// first item it sees per process — so `--undo` still refuses a batch
+/// whose items can't all be placed. What the call gives back is a
+/// per-item answer: a failure carries the reason to quote, so there
+/// is no command to spawn, no stderr to read and no filesystem to
+/// probe to learn what became of each item.
+///
+/// The one thing it refuses is an item in a File Provider's folder,
+/// which Finder can move. Those are handed to Finder instead.
 pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
-  if !Path::new(TRASH_BIN).exists() {
-    fail!(
-      "can: {} is missing; can needs macOS 15 or later",
-      TRASH_BIN
-    );
+  let home = canonical_home();
+  let mut outcomes = Vec::with_capacity(files.len());
+  let mut cloud = Vec::new();
+
+  for (index, file) in files.iter().enumerate() {
+    match trash_item(file) {
+      Ok(()) => outcomes.push(Outcome::Trashed),
+      Err(reason) => {
+        let in_provider = home
+          .as_deref()
+          .is_some_and(|home| in_file_provider_domain(file, home));
+        if in_provider {
+          cloud.push(index);
+        }
+        outcomes.push(Outcome::Failed(reason));
+      }
+    }
   }
 
-  trash_with_command(files)
+  if cloud.is_empty() {
+    return outcomes;
+  }
+
+  // Finder can fail partway, having trashed some of them already, so
+  // its error only explains what is still in place.
+  let paths: Vec<PathBuf> =
+    cloud.iter().map(|&index| files[index].clone()).collect();
+  let reason = trash_with_finder(&paths)
+    .err()
+    .unwrap_or_else(|| "no reason was given".to_string());
+
+  for index in cloud {
+    outcomes[index] = if still_there(&files[index]) {
+      Outcome::Failed(reason.clone())
+    } else {
+      Outcome::Trashed
+    };
+  }
+
+  outcomes
 }
 
-/// Move the batch in one pass and say what became of each item.
-fn trash_with_command(files: &[PathBuf]) -> Vec<Outcome> {
-  // Nothing ran yet, so a spawn failure is the whole batch.
-  let output = match Command::new(TRASH_BIN).args(files).output() {
-    Ok(output) => output,
-    Err(e) => {
-      let reason = e.to_string();
-      return files
-        .iter()
-        .map(|_| Outcome::Failed(reason.clone()))
-        .collect();
-    }
-  };
+/// Move one item to the trash, or say why it would not go.
+///
+/// Each call gets its own autorelease pool so the URL and the error
+/// it may return are freed straight away rather than at the end of a
+/// long batch.
+#[cfg(target_os = "macos")]
+fn trash_item(file: &Path) -> Result<(), String> {
+  autoreleasepool(|_| {
+    let url = file_url(file)?;
+    NSFileManager::defaultManager()
+      .trashItemAtURL_resultingItemURL_error(&url, None)
+      .map_err(|error| error.localizedDescription().to_string())
+  })
+}
 
-  if output.status.success() {
-    return files.iter().map(|_| Outcome::Trashed).collect();
-  }
+#[cfg(not(target_os = "macos"))]
+fn trash_item(_file: &Path) -> Result<(), String> {
+  Err("not macOS".to_string())
+}
 
-  let stderr = from_utf8(&output.stderr).unwrap_or("").trim();
-  let mut reason = stderr.to_string();
+/// A file URL for `path`, built from the file system's own bytes
+/// rather than from text, so a name that is not valid UTF-8 still
+/// names the file it is.
+#[cfg(target_os = "macos")]
+fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
+  use std::ffi::CString;
+  use std::os::unix::ffi::OsStrExt;
+  use std::ptr::NonNull;
 
-  // The command refuses items in a File Provider's folder with a
-  // permission error, while still trashing the rest of the batch.
-  // Whatever is left is handed to Finder instead.
-  let leftovers: Vec<PathBuf> = files
-    .iter()
-    .filter(|file| still_there(file))
-    .cloned()
-    .collect();
+  let bytes = CString::new(path.as_os_str().as_bytes())
+    .map_err(|_| "the path holds a NUL byte".to_string())?;
+  let ptr = NonNull::new(bytes.as_ptr().cast_mut())
+    .expect("a CString's pointer is never null");
+  // SAFETY: `bytes` is NUL-terminated and outlives the call, and the
+  // URL copies the path rather than borrowing it.
+  Ok(unsafe {
+    NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+      ptr, false, None,
+    )
+  })
+}
 
-  if let Some(home) = env::var_os("HOME") {
-    // The leftover paths are canonical, so the roots have to be too:
-    // a home reached through a symlink would never match otherwise,
-    // and the miss would be silent.
-    let given = Path::new(&home).to_path_buf();
-    let home = fs::canonicalize(&home).unwrap_or(given);
-    let cloud: Vec<PathBuf> = leftovers
-      .iter()
-      .filter(|file| in_file_provider_domain(file, &home))
-      .cloned()
-      .collect();
-
-    if !cloud.is_empty() {
-      // Finder can fail partway, having trashed some of them already,
-      // so its error only explains what is still in place.
-      if let Err(e) = trash_with_finder(&cloud) {
-        reason = e;
-      }
-    }
-  }
-
-  // `trash` and Finder both answer for the batch rather than per item,
-  // and either can end unhappy without having said why.
-  if reason.is_empty() {
-    reason = "no reason was given".to_string();
-  }
-
-  // What became of each item is read off the filesystem rather than
-  // tracked: neither command answers per item, and an item is trashed
-  // exactly when it is no longer where it was.
-  files
-    .iter()
-    .map(|file| {
-      if still_there(file) {
-        Outcome::Failed(reason.clone())
-      } else {
-        Outcome::Trashed
-      }
-    })
-    .collect()
+/// The home directory as canonical paths see it: the paths to trash
+/// are canonical, so a home reached through a symlink would never
+/// match otherwise, and the miss would be silent.
+fn canonical_home() -> Option<PathBuf> {
+  let home = env::var_os("HOME")?;
+  let given = Path::new(&home).to_path_buf();
+  Some(fs::canonicalize(&given).unwrap_or(given))
 }
 
 /// Whether the item is still where it was: a trashed item is gone
@@ -327,20 +348,20 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
     .collect()
 }
 
-/// Finder's refusal of a request to empty a trash that holds nothing.
-/// It would put up a dialog, and a script cannot answer one, so the
-/// request comes back as an error rather than as a no-op.
-const NOTHING_TO_EMPTY: &str = "(-128)";
-
 /// Empty the trash.
 ///
 /// Finder does the emptying: it clears every volume's trash, not just
 /// this one, and copes with locked files.
 ///
-/// A trash that already holds nothing is not a failure. `--empty` and
-/// `--purge` both run again over a trash the last run left clean, and
-/// Finder refuses that rather than doing nothing, so the refusal is
-/// only a failure once something is known to be left behind.
+/// `empty trash` raises an error over a trash that already holds
+/// nothing, since it would put up a dialog instead and a script
+/// cannot answer one. `--empty` and `--purge` both run again over a
+/// trash the last run left clean, so the script asks Finder for the
+/// item count and guards the call with it.
+///
+/// Finder says it emptied the trash even when a locked item or one
+/// owned by someone else survives, so the trash is read afterwards
+/// rather than believed. A trash that cannot be read is a failure.
 ///
 /// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
 /// left alone. Deleting it doesn't stick: Finder holds it in memory
@@ -349,28 +370,27 @@ const NOTHING_TO_EMPTY: &str = "(-128)";
 /// written since the item was trashed, and the items they describe are
 /// gone.
 pub fn empty_trash(trash_path: &Path, verbose: bool) {
-  if let Err(reason) =
-    run_applescript("tell application \"Finder\" to empty trash", &[])
-  {
-    if !nothing_to_empty(&reason, has_items(trash_path)) {
-      fail!("can: Failed to empty the trash: {}", reason);
-    }
+  const SCRIPT: &str = r#"
+tell application "Finder"
+  if (count items of trash) > 0 then
+    empty trash
+  end if
+end tell
+"#;
+
+  if let Err(reason) = run_applescript(SCRIPT, &[]) {
+    fail!("can: Failed to empty the trash: {}", reason);
+  }
+
+  match has_items(trash_path) {
+    Ok(false) => {}
+    Ok(true) => fail!("can: Trash still has items"),
+    Err(e) => fail!("can: Could not read the trash: {}", e),
   }
 
   if verbose {
     println!("Trash emptied");
   }
-}
-
-/// Whether Finder's refusal means the trash held nothing rather than
-/// that something would not go.
-///
-/// Only that one refusal is read as "nothing to empty", and only when
-/// the trash can be read and holds nothing but its own store. A trash
-/// that cannot be read counts as one that holds something: assuming
-/// otherwise would swallow a refusal that mattered.
-fn nothing_to_empty(reason: &str, left: io::Result<bool>) -> bool {
-  reason.contains(NOTHING_TO_EMPTY) && left.is_ok_and(|left| !left)
 }
 
 /// Empty the trash and then remove the put-back store for good, so the
@@ -385,21 +405,6 @@ fn nothing_to_empty(reason: &str, left: io::Result<bool>) -> bool {
 /// the store it builds then is empty.
 pub fn purge(trash_path: &Path, verbose: bool) {
   empty_trash(trash_path, verbose);
-
-  // Finder says it emptied the trash even when something in it
-  // survives — locked, or owned by someone else — and that item's
-  // record is the only copy of where it came from.
-  match has_items(trash_path) {
-    Ok(false) => {}
-    Ok(true) => fail!(
-      "can: Trash still has items; kept the records of where they \
-       came from"
-    ),
-    Err(e) => fail!(
-      "can: Could not read the trash, so kept its records: {}",
-      e
-    ),
-  }
 
   stop_finder();
 
@@ -575,40 +580,6 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
 
     assert!(result.is_err());
-  }
-
-  /// What Finder says when it refuses to empty a trash that holds
-  /// nothing, exactly as `osascript` reports it.
-  const REFUSED: &str =
-    "29:40: execution error: Finder got an error: \
-                         The operation can’t be completed. (-128)";
-
-  #[test]
-  fn a_refusal_over_an_empty_trash_is_not_a_failure() {
-    assert!(nothing_to_empty(REFUSED, Ok(false)));
-  }
-
-  #[test]
-  fn a_refusal_with_items_still_in_the_trash_is_a_failure() {
-    assert!(!nothing_to_empty(REFUSED, Ok(true)));
-  }
-
-  #[test]
-  fn a_refusal_that_cannot_be_checked_is_a_failure() {
-    use std::io::Error;
-
-    let unreadable = Err(Error::other("permission denied"));
-    assert!(!nothing_to_empty(REFUSED, unreadable));
-  }
-
-  #[test]
-  fn any_other_refusal_is_a_failure() {
-    // Automation permission denied, and the trash empty: `can` was
-    // never allowed to empty it, so saying it did would be a lie.
-    let denied =
-      "29:40: execution error: Not authorized to send Apple events \
-       to Finder. (-1743)";
-    assert!(!nothing_to_empty(denied, Ok(false)));
   }
 
   /// How stale a timestamp taken just now may look and still count.
@@ -814,6 +785,19 @@ mod tests {
     assert_eq!(
       finder_paths(&paths),
       [OsStr::new("/Users/josh/Hüttenkäse.pdf")]
+    );
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn a_path_becomes_a_file_url_holding_its_name() {
+    let path = Path::new("/Users/josh/Hüttenkäse 2.txt");
+
+    let url = file_url(path).unwrap();
+
+    assert_eq!(
+      url.path().unwrap().to_string(),
+      path.to_str().unwrap()
     );
   }
 }
