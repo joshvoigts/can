@@ -16,7 +16,7 @@ use std::process;
 use std::process::{Command, Stdio};
 use std::str::from_utf8;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The items in a single trash directory: `~/.Trash` itself (unlike
 /// Linux, macOS keeps no `files`/`info` split), enriched with the
@@ -359,13 +359,13 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
 /// nothing, since it would put up a dialog instead and a script
 /// cannot answer one. `--empty` and `--purge` both run again over a
 /// trash the last run left clean, so the script asks Finder for the
-/// item count and guards the call with it, then asks again afterwards.
+/// item count and guards the call with it.
 ///
-/// Finder says it emptied the trash even when a locked item or one
-/// owned by someone else survives, so the script asks for the count
-/// again afterwards: that count covers every volume's trash, not just
-/// `~/.Trash`. `~/.Trash` is then read directly as well, so the home
-/// trash is checked against the filesystem rather than trusted to
+/// Finder can still be deleting when `empty trash` returns, so the
+/// caller polls the count with a deadline instead of trusting the
+/// first answer. The count covers every volume's trash and excludes
+/// `.DS_Store`, matching the direct filesystem check below. That check
+/// also makes sure the home trash was read rather than trusted to
 /// Finder, and a trash that cannot be read is a failure.
 ///
 /// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
@@ -375,25 +375,42 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
 /// written since the item was trashed, and the items they describe are
 /// gone.
 pub fn empty_trash(trash_path: &Path, verbose: bool) {
-  const SCRIPT: &str = r#"
+  const EMPTY_SCRIPT: &str = r#"
 tell application "Finder"
-  if (count items of trash) > 0 then
+  set remaining to items of trash whose name is not ".DS_Store"
+  if (count remaining) > 0 then
     empty trash
   end if
-  return (count items of trash)
 end tell
 "#;
+  const COUNT_SCRIPT: &str = r#"
+tell application "Finder"
+  set remaining to items of trash whose name is not ".DS_Store"
+  return (count remaining)
+end tell
+"#;
+  const EMPTY_TIMEOUT: Duration = Duration::from_secs(30);
+  const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-  match run_applescript(SCRIPT, &[]) {
-    Ok(answer) => match remaining_items(&answer) {
-      Ok(0) => {}
-      Ok(_) => fail!("can: Trash still has items"),
-      Err(reason) => {
-        fail!("can: Could not check the trash: {}", reason)
-      }
+  if let Err(reason) = run_applescript(EMPTY_SCRIPT, &[]) {
+    fail!("can: Failed to empty the trash: {}", reason);
+  }
+
+  let empty = wait_for_empty(
+    || {
+      run_applescript(COUNT_SCRIPT, &[])
+        .and_then(|answer| remaining_items(&answer))
     },
+    EMPTY_TIMEOUT,
+    POLL_INTERVAL,
+  );
+  match empty {
+    Ok(true) => {}
+    Ok(false) => {
+      fail!("can: Finder did not finish emptying the trash")
+    }
     Err(reason) => {
-      fail!("can: Failed to empty the trash: {}", reason)
+      fail!("can: Could not check the trash: {}", reason)
     }
   }
 
@@ -405,6 +422,29 @@ end tell
 
   if verbose {
     println!("Trash emptied");
+  }
+}
+
+/// Wait for Finder to report an empty trash.
+///
+/// `Ok(true)` means Finder reported zero. `Ok(false)` means the
+/// deadline expired with items still reported, so the caller fails
+/// closed rather than waiting forever.
+fn wait_for_empty(
+  mut remaining: impl FnMut() -> Result<usize, String>,
+  timeout: Duration,
+  interval: Duration,
+) -> Result<bool, String> {
+  let start = Instant::now();
+  loop {
+    let count = remaining()?;
+    if count == 0 {
+      return Ok(true);
+    }
+    if start.elapsed() >= timeout {
+      return Ok(false);
+    }
+    thread::sleep(interval);
   }
 }
 
@@ -618,6 +658,34 @@ mod tests {
   fn an_answer_that_is_not_a_count_checks_nothing() {
     assert!(remaining_items("").is_err());
     assert!(remaining_items("something else").is_err());
+  }
+
+  #[test]
+  fn waiting_for_empty_accepts_a_later_zero() {
+    let mut counts = [2usize, 1, 0].into_iter();
+    let result = wait_for_empty(
+      || Ok(counts.next().unwrap()),
+      Duration::from_secs(1),
+      Duration::ZERO,
+    );
+    assert_eq!(result, Ok(true));
+  }
+
+  #[test]
+  fn waiting_for_empty_fails_closed_at_the_deadline() {
+    let result =
+      wait_for_empty(|| Ok(1), Duration::ZERO, Duration::ZERO);
+    assert_eq!(result, Ok(false));
+  }
+
+  #[test]
+  fn waiting_for_empty_propagates_a_check_error() {
+    let result = wait_for_empty(
+      || Err("bad answer".to_string()),
+      Duration::from_secs(1),
+      Duration::ZERO,
+    );
+    assert_eq!(result, Err("bad answer".to_string()));
   }
 
   /// How stale a timestamp taken just now may look and still count.

@@ -46,7 +46,7 @@ Getting the added time needs a `getattrlist` call, since `stat` carries no such 
 
 `empty trash` raises an error when the trash already holds nothing — Finder would put up a dialog instead, and a script cannot answer one. Since `--empty` and `--purge` both run again over a trash the last run left clean, the script asks Finder for the item count and guards the call, so an empty trash is a no-op rather than a failure.
 
-Finder's answer is not the last word: `empty trash` reports success even when a locked item or one owned by someone else survives. So the script asks Finder for the count again afterwards — that covers every volume's trash, not just `~/.Trash` — and `can` also reads `~/.Trash` directly afterwards. An item still there fails the emptying, an answer that is not a count fails it too, and a trash that cannot be read is a failure as well.
+Finder's answer is not the last word: `empty trash` reports success even when a locked item or one owned by someone else survives, and Finder can acknowledge the request before deletion finishes. So `can` polls Finder's count with a deadline instead of trusting the first answer. The count covers every volume's trash and excludes `.DS_Store`, matching the direct check; `can` also reads `~/.Trash` directly afterwards. An item still there fails the emptying. A timeout also fails it. An answer that is not a count or an unreadable trash fails it too.
 
 `~/.Trash/.DS_Store` is Finder's file and emptying leaves it alone. It keeps the name and original folder of every item ever trashed, long after the file itself is gone, and deleting it doesn't help on its own: Finder holds the store in memory and writes its copy straight back on its next UI event.
 
