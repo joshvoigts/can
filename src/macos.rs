@@ -259,11 +259,14 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
     .map_err(|_| "the path holds a NUL byte".to_string())?;
   let ptr = NonNull::new(bytes.as_ptr().cast_mut())
     .expect("a CString's pointer is never null");
+  let is_dir = path
+    .symlink_metadata()
+    .is_ok_and(|metadata| metadata.is_dir());
   // SAFETY: `bytes` is NUL-terminated and outlives the call, and the
   // URL copies the path rather than borrowing it.
   Ok(unsafe {
     NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
-      ptr, false, None,
+      ptr, is_dir, None,
     )
   })
 }
@@ -289,7 +292,7 @@ fn still_there(path: &Path) -> bool {
 /// Whether `path` sits inside a File Provider's folder, the place
 /// macOS hands items to a File Provider extension. `NSFileManager`
 /// refuses to trash those with a permission error, while Finder moves
-/// them to `~/.Trash` and records where they came from.
+/// them to the appropriate trash and records where they came from.
 ///
 /// A provider's own folder is excluded: trashing one of those through
 /// Finder would remove the whole provider rather than an item in it.
@@ -350,23 +353,26 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
     .collect()
 }
 
-/// Empty the trash.
-///
-/// Finder does the emptying: it clears every volume's trash, not just
-/// this one, and copes with locked files.
+/// Empty the trash: `~/.Trash` through Finder, and every other
+/// mounted volume's `.Trashes/<uid>` directly.
 ///
 /// `empty trash` raises an error over a trash that already holds
 /// nothing, since it would put up a dialog instead and a script
 /// cannot answer one. `--empty` and `--purge` both run again over a
 /// trash the last run left clean, so the script asks Finder for the
-/// item count and guards the call with it.
+/// home trash item count and guards the call with it.
 ///
-/// Finder can still be deleting when `empty trash` returns, so the
-/// caller polls the count with a deadline instead of trusting the
-/// first answer. The count covers every volume's trash and excludes
-/// `.DS_Store`, matching the direct filesystem check below. That check
-/// also makes sure the home trash was read rather than trusted to
-/// Finder, and a trash that cannot be read is a failure.
+/// Finder's script only reaches `~/.Trash`: its `trash` collection
+/// does not include items in another volume's trash. Those are
+/// removed directly, leaving each volume's `.DS_Store` alone, as
+/// Finder does.
+///
+/// Finder can still be deleting when `empty trash` returns, and it
+/// reports success even when something survives, so `can` polls the
+/// home trash on disk with a deadline instead of trusting Finder's
+/// first answer. Every volume's trash is checked afterwards: an item
+/// still there, a timeout, or a trash that cannot be read is a
+/// failure.
 ///
 /// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
 /// left alone. Deleting it doesn't stick: Finder holds it in memory
@@ -383,12 +389,6 @@ tell application "Finder"
   end if
 end tell
 "#;
-  const COUNT_SCRIPT: &str = r#"
-tell application "Finder"
-  set remaining to items of trash whose name is not ".DS_Store"
-  return (count remaining)
-end tell
-"#;
   const EMPTY_TIMEOUT: Duration = Duration::from_secs(30);
   const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -397,10 +397,7 @@ end tell
   }
 
   let empty = wait_for_empty(
-    || {
-      run_applescript(COUNT_SCRIPT, &[])
-        .and_then(|answer| remaining_items(&answer))
-    },
+    || has_items(trash_path).map_err(|e| e.to_string()),
     EMPTY_TIMEOUT,
     POLL_INTERVAL,
   );
@@ -410,14 +407,41 @@ end tell
       fail!("can: Finder did not finish emptying the trash")
     }
     Err(reason) => {
-      fail!("can: Could not check the trash: {}", reason)
+      fail!("can: Could not read the trash: {}", reason)
     }
   }
 
-  match has_items(trash_path) {
-    Ok(false) => {}
-    Ok(true) => fail!("can: Trash still has items"),
-    Err(e) => fail!("can: Could not read the trash: {}", e),
+  let other_trashes = match other_trash_paths() {
+    Ok(paths) => paths,
+    Err(e) => {
+      fail!("can: Could not find other volumes' trashes: {}", e)
+    }
+  };
+
+  let mut failure = None;
+  for path in &other_trashes {
+    if let Err(reason) = empty_trash_dir(path) {
+      if failure.is_none() {
+        failure = Some(reason);
+      }
+    }
+  }
+  if let Some(reason) = failure {
+    fail!("can: Failed to empty the trash: {}", reason);
+  }
+
+  for path in &other_trashes {
+    match has_items(path) {
+      Ok(false) => {}
+      Ok(true) => fail!("can: Trash still has items"),
+      Err(e) => {
+        fail!(
+          "can: Could not read the trash at {}: {}",
+          path.display(),
+          e
+        )
+      }
+    }
   }
 
   if verbose {
@@ -425,20 +449,108 @@ end tell
   }
 }
 
-/// Wait for Finder to report an empty trash.
+/// The current user's trash directory on every mounted volume other
+/// than the home one, plus the boot volume's root and data volume
+/// trashes and iCloud Drive's trash, none of which sit under
+/// `/Volumes`.
+fn other_trash_paths() -> io::Result<Vec<PathBuf>> {
+  let uid = unsafe { libc::getuid() }.to_string();
+  let mut paths = volume_trash_paths(Path::new("/Volumes"), &uid)?;
+  paths.push(Path::new("/").join(".Trashes").join(&uid));
+  paths.push(
+    Path::new("/System/Volumes/Data")
+      .join(".Trashes")
+      .join(&uid),
+  );
+  if let Some(home) = env::var_os("HOME") {
+    paths.push(
+      Path::new(&home)
+        .join("Library/Mobile Documents/com~apple~CloudDocs/.Trash"),
+    );
+  }
+  Ok(paths)
+}
+
+/// The `.Trashes/<uid>` path for each directory mounted under
+/// `volumes`. A path that doesn't exist holds nothing, so every
+/// mounted directory is included rather than only those with a trash
+/// directory already present.
+fn volume_trash_paths(
+  volumes: &Path,
+  uid: &str,
+) -> io::Result<Vec<PathBuf>> {
+  let entries = match fs::read_dir(volumes) {
+    Ok(entries) => entries,
+    Err(e) if e.kind() == ErrorKind::NotFound => {
+      return Ok(Vec::new())
+    }
+    Err(e) => return Err(e),
+  };
+
+  let mut paths = Vec::new();
+  for entry in entries {
+    let entry = entry?;
+    if entry.file_type()?.is_dir() {
+      paths.push(entry.path().join(".Trashes").join(uid));
+    }
+  }
+  Ok(paths)
+}
+
+/// Remove everything in one trash directory except Finder's store.
 ///
-/// `Ok(true)` means Finder reported zero. `Ok(false)` means the
-/// deadline expired with items still reported, so the caller fails
+/// The home trash is emptied through Finder; this is for the other
+/// volumes' trashes, which Finder's script never reaches. A failure
+/// names the item that would not go.
+fn empty_trash_dir(trash_path: &Path) -> Result<(), String> {
+  let entries = match fs::read_dir(trash_path) {
+    Ok(entries) => entries,
+    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+    Err(e) => return Err(format!("{}: {}", trash_path.display(), e)),
+  };
+
+  let mut failure = None;
+  for entry in entries {
+    let entry = match entry {
+      Ok(entry) => entry,
+      Err(e) => {
+        if failure.is_none() {
+          failure = Some(format!("{}: {}", trash_path.display(), e));
+        }
+        continue;
+      }
+    };
+    if entry.file_name().to_str() == Some(".DS_Store") {
+      continue;
+    }
+    let path = entry.path();
+    let result = match entry.file_type() {
+      Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
+      Ok(_) => fs::remove_file(&path),
+      Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+      if failure.is_none() {
+        failure = Some(format!("{}: {}", path.display(), e));
+      }
+    }
+  }
+  failure.map_or(Ok(()), Err)
+}
+
+/// Wait for the home trash to be empty.
+///
+/// `Ok(true)` means the trash is empty. `Ok(false)` means the
+/// deadline expired with items still there, so the caller fails
 /// closed rather than waiting forever.
 fn wait_for_empty(
-  mut remaining: impl FnMut() -> Result<usize, String>,
+  mut has_items: impl FnMut() -> Result<bool, String>,
   timeout: Duration,
   interval: Duration,
 ) -> Result<bool, String> {
   let start = Instant::now();
   loop {
-    let count = remaining()?;
-    if count == 0 {
+    if !has_items()? {
       return Ok(true);
     }
     if start.elapsed() >= timeout {
@@ -446,17 +558,6 @@ fn wait_for_empty(
     }
     thread::sleep(interval);
   }
-}
-
-/// How many items Finder says are left in the trash.
-///
-/// An answer that isn't a number proves nothing about the emptying, so
-/// it is an error rather than a checked trash.
-fn remaining_items(answer: &str) -> Result<usize, String> {
-  let answer = answer.trim();
-  answer.parse().map_err(|_| {
-    format!("unexpected answer from Finder: {:?}", answer)
-  })
 }
 
 /// Empty the trash and then remove the put-back store for good, so the
@@ -649,22 +750,54 @@ mod tests {
   }
 
   #[test]
-  fn finders_count_is_read_from_its_answer() {
-    assert_eq!(remaining_items("0\n"), Ok(0));
-    assert_eq!(remaining_items("2\n"), Ok(2));
+  fn emptying_a_volume_trash_removes_items_but_keeps_the_store() {
+    let dir = temp_dir("empty-dir");
+    fs::write(dir.join(".DS_Store"), "z").unwrap();
+    fs::write(dir.join("a.txt"), "x").unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/b.txt"), "y").unwrap();
+
+    assert_eq!(empty_trash_dir(&dir), Ok(()));
+    assert!(!has_items(&dir).unwrap());
+    assert!(dir.join(".DS_Store").exists());
+    assert!(!dir.join("sub").exists());
+
+    fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
-  fn an_answer_that_is_not_a_count_checks_nothing() {
-    assert!(remaining_items("").is_err());
-    assert!(remaining_items("something else").is_err());
+  fn emptying_a_missing_volume_trash_does_nothing() {
+    let dir = std::env::temp_dir()
+      .join(format!("can-empty-missing-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(empty_trash_dir(&dir), Ok(()));
   }
 
   #[test]
-  fn waiting_for_empty_accepts_a_later_zero() {
-    let mut counts = [2usize, 1, 0].into_iter();
+  fn volume_trash_paths_cover_directories_only() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("volumes");
+    fs::create_dir(dir.join("drive")).unwrap();
+    fs::write(dir.join("file"), "x").unwrap();
+    symlink(dir.join("drive"), dir.join("link")).unwrap();
+
+    let paths = volume_trash_paths(&dir, "501").unwrap();
+
+    assert_eq!(
+      paths,
+      [dir.join("drive").join(".Trashes").join("501")]
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn waiting_for_empty_accepts_a_later_empty() {
+    let mut states = [true, true, false].into_iter();
     let result = wait_for_empty(
-      || Ok(counts.next().unwrap()),
+      || Ok(states.next().unwrap()),
       Duration::from_secs(1),
       Duration::ZERO,
     );
@@ -674,7 +807,7 @@ mod tests {
   #[test]
   fn waiting_for_empty_fails_closed_at_the_deadline() {
     let result =
-      wait_for_empty(|| Ok(1), Duration::ZERO, Duration::ZERO);
+      wait_for_empty(|| Ok(true), Duration::ZERO, Duration::ZERO);
     assert_eq!(result, Ok(false));
   }
 
@@ -905,5 +1038,20 @@ mod tests {
       url.path().unwrap().to_string(),
       path.to_str().unwrap()
     );
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn a_directory_path_becomes_a_directory_file_url() {
+    let dir = temp_dir("url-dir");
+
+    let url = file_url(&dir).unwrap();
+
+    assert_eq!(
+      url.path().unwrap().to_string(),
+      dir.to_str().unwrap()
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
   }
 }

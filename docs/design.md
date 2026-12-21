@@ -8,7 +8,7 @@ The actions are one clap group, so `--list`, `--restore`, `--undo`, `--empty` an
 
 The same instinct runs through the rest of `can`: an argument `can` refuses leaves the filesystem untouched, and an item it can't place is left in the trash rather than put back somewhere guessed at.
 
-It cuts both ways, though. Finder says it emptied the trash even when something survives, so `can` does not take its success as the answer: it polls Finder's count with a deadline, reads `~/.Trash` itself, and treats an unexpected answer, a timeout, or an unreadable trash as a failure. The script asks Finder for the item count before emptying too, since `empty trash` over a trash that already holds nothing raises an error a script cannot answer.
+It cuts both ways, though. Finder says it emptied the trash even when something survives, and its `empty trash` script reaches only `~/.Trash`, so `can` empties other volumes' and iCloud Drive's trashes itself and polls `~/.Trash` on disk with a deadline rather than taking Finder's word for it. A timeout, an item still there, or an unreadable trash is a failure. The script asks Finder for the home trash item count before emptying too, since `empty trash` over a trash that already holds nothing raises an error a script cannot answer.
 
 ## Restoring never overwrites
 

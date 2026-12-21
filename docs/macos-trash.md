@@ -4,13 +4,13 @@ What macOS records about a trashed item, and what that means for `can`. See [des
 
 ## One volume at a time
 
-`can` only looks at `~/.Trash`. Items trashed from another volume go to that volume's trash, where `--list`, `--restore` and `--undo` don't see them and `--purge` doesn't reach their records. `can --help` says so too.
+`--list`, `--restore` and `--undo` only look at `~/.Trash`. Items trashed from another volume or iCloud Drive go to that volume's or iCloud Drive's trash, where those actions don't see them and `--purge` doesn't reach their records; `--empty` does clear them. `can --help` says so too.
 
 ## Trashing
 
 On macOS `can` trashes through `NSFileManager`'s `trashItemAtURL`, one item per call. That is the call `/usr/bin/trash` makes, so items land in their own volume's trash and the call records where the first item came from, which is what Finder's Put Back and `--restore` need. A macOS bug keeps that record for only the first item `trashItemAtURL` sees per process, so a batch trashes completely but only its first item can be placed; `--undo` refuses such a batch. Each call answers for its own item, so a failure comes with the reason to quote.
 
-The call refuses items inside a File Provider's folder with a permission error, even though Finder moves them: cloud storage services under `~/Library/CloudStorage` (Dropbox, OneDrive, Google Drive) and iCloud Drive under `~/Library/Mobile Documents`. Those items are handed to Finder instead: Finder moves them to `~/.Trash` and records where they came from, as it does for a drag to the Trash. A provider's own folder is never handed over, so a provider can't be trashed as a whole. The hand-off needs automation permission for Finder, the same permission `--empty` needs.
+The call refuses items inside a File Provider's folder with a permission error, even though Finder moves them: cloud storage services under `~/Library/CloudStorage` (Dropbox, OneDrive, Google Drive) and iCloud Drive under `~/Library/Mobile Documents`. Those items are handed to Finder instead: Finder moves them to the trash it uses for them and records where they came from, as it does for a drag to the Trash. A provider's own folder is never handed over, so a provider can't be trashed as a whole. The hand-off needs automation permission for Finder, the same permission `--empty` needs.
 
 ## Put-back records
 
@@ -42,13 +42,13 @@ Getting the added time needs a `getattrlist` call, since `stat` carries no such 
 
 ## Emptying
 
-`--empty` asks Finder to empty the trash, because Finder clears every volume's trash rather than just `~/.Trash`, and copes with locked files.
+`--empty` empties `~/.Trash` through Finder, each mounted volume's `.Trashes/<uid>` directly, and iCloud Drive's `.Trash` directly: Finder's `empty trash` script only reaches the home trash, and its `trash` collection does not include another volume's items.
 
-`empty trash` raises an error when the trash already holds nothing — Finder would put up a dialog instead, and a script cannot answer one. Since `--empty` and `--purge` both run again over a trash the last run left clean, the script asks Finder for the item count and guards the call, so an empty trash is a no-op rather than a failure.
+`empty trash` raises an error when the home trash already holds nothing — Finder would put up a dialog instead, and a script cannot answer one. Since `--empty` and `--purge` both run again over a trash the last run left clean, the script asks Finder for the home trash item count and guards the call, so an empty trash is a no-op rather than a failure.
 
-Finder's answer is not the last word: `empty trash` reports success even when a locked item or one owned by someone else survives, and Finder can acknowledge the request before deletion finishes. So `can` polls Finder's count with a deadline instead of trusting the first answer. The count covers every volume's trash and excludes `.DS_Store`, matching the direct check; `can` also reads `~/.Trash` directly afterwards. An item still there fails the emptying. A timeout also fails it. An answer that is not a count or an unreadable trash fails it too.
+Finder's answer is not the last word: `empty trash` reports success even when a locked item or one owned by someone else survives, and Finder can acknowledge the request before deletion finishes. So `can` polls `~/.Trash` on disk with a deadline instead of trusting Finder's first answer. After the other volumes' and iCloud Drive's trashes are removed directly, every trash is checked on disk. An item still there fails the emptying. A timeout also fails it. An unreadable trash fails it too.
 
-`~/.Trash/.DS_Store` is Finder's file and emptying leaves it alone. It keeps the name and original folder of every item ever trashed, long after the file itself is gone, and deleting it doesn't help on its own: Finder holds the store in memory and writes its copy straight back on its next UI event.
+`~/.Trash/.DS_Store` is Finder's file and emptying leaves it alone; the store in each other volume's trash and in iCloud Drive's trash is left alone the same way. It keeps the name and original folder of every item ever trashed, long after the file itself is gone, and deleting it doesn't help on its own: Finder holds the store in memory and writes its copy straight back on its next UI event.
 
 ## Purging
 
