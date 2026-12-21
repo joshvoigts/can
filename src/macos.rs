@@ -359,11 +359,14 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
 /// nothing, since it would put up a dialog instead and a script
 /// cannot answer one. `--empty` and `--purge` both run again over a
 /// trash the last run left clean, so the script asks Finder for the
-/// item count and guards the call with it.
+/// item count and guards the call with it, then asks again afterwards.
 ///
 /// Finder says it emptied the trash even when a locked item or one
-/// owned by someone else survives, so the trash is read afterwards
-/// rather than believed. A trash that cannot be read is a failure.
+/// owned by someone else survives, so the script asks for the count
+/// again afterwards: that count covers every volume's trash, not just
+/// `~/.Trash`. `~/.Trash` is then read directly as well, so the home
+/// trash is checked against the filesystem rather than trusted to
+/// Finder, and a trash that cannot be read is a failure.
 ///
 /// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
 /// left alone. Deleting it doesn't stick: Finder holds it in memory
@@ -377,11 +380,21 @@ tell application "Finder"
   if (count items of trash) > 0 then
     empty trash
   end if
+  return (count items of trash)
 end tell
 "#;
 
-  if let Err(reason) = run_applescript(SCRIPT, &[]) {
-    fail!("can: Failed to empty the trash: {}", reason);
+  match run_applescript(SCRIPT, &[]) {
+    Ok(answer) => match remaining_items(&answer) {
+      Ok(0) => {}
+      Ok(_) => fail!("can: Trash still has items"),
+      Err(reason) => {
+        fail!("can: Could not check the trash: {}", reason)
+      }
+    },
+    Err(reason) => {
+      fail!("can: Failed to empty the trash: {}", reason)
+    }
   }
 
   match has_items(trash_path) {
@@ -393,6 +406,17 @@ end tell
   if verbose {
     println!("Trash emptied");
   }
+}
+
+/// How many items Finder says are left in the trash.
+///
+/// An answer that isn't a number proves nothing about the emptying, so
+/// it is an error rather than a checked trash.
+fn remaining_items(answer: &str) -> Result<usize, String> {
+  let answer = answer.trim();
+  answer.parse().map_err(|_| {
+    format!("unexpected answer from Finder: {:?}", answer)
+  })
 }
 
 /// Empty the trash and then remove the put-back store for good, so the
@@ -582,6 +606,18 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
 
     assert!(result.is_err());
+  }
+
+  #[test]
+  fn finders_count_is_read_from_its_answer() {
+    assert_eq!(remaining_items("0\n"), Ok(0));
+    assert_eq!(remaining_items("2\n"), Ok(2));
+  }
+
+  #[test]
+  fn an_answer_that_is_not_a_count_checks_nothing() {
+    assert!(remaining_items("").is_err());
+    assert!(remaining_items("something else").is_err());
   }
 
   /// How stale a timestamp taken just now may look and still count.
