@@ -1,34 +1,8 @@
 #!/usr/bin/perl
 #
-# Print the records in a macOS .DS_Store, optionally filtered by key or
-# property prefix. This is the standalone counterpart to src/dsstore.rs:
-# it uses the same heuristic (scan the raw bytes for well-formed records
-# rather than rebuild the B-tree), which makes it handy for checking by
-# hand what Finder actually wrote.
-#
-#     u32 char_count | UTF-16BE key | 4-byte property | 4-byte type | payload
-#
-# A record is believed when its property is four printable characters,
-# its type is one we know and its payload fits in the file. Anything
-# else advances the scan by one byte.
-#
-# Usage:
-#     dsstore-records.pl [filter] [file ...]
-#
-# filter      show only records whose key (the item's name) or property
-#             (ptbL, ptbN, bwsp, ...) starts with this string
-#             (default: show every record)
-# file        default: ~/.Trash/.DS_Store
-#
-# Examples:
-#     dsstore-records.pl ptb  ~/.Trash/.DS_Store   # put-back records
-#     dsstore-records.pl ''   ~/.Trash/.DS_Store   # everything
-#     dsstore-records.pl a.png ~/.Trash/.DS_Store  # one item's records
-#
-# Finder writes `ptbL` (original parent directory) and `ptbN` (original
-# name) for each trashed item; both are `ustr`, so values print as text.
-# A `blob` payload is binary and prints as an empty value, but its key
-# and tag still show up.
+# Usage: dsstore-records.pl [filter] [file ...]
+# filter matches key/property prefixes; files default to ~/.Trash/.DS_Store.
+# See docs/macos-trash.md for the record format.
 
 use strict;
 use warnings;
@@ -51,8 +25,6 @@ for my $file (@files) {
     my $n = unpack 'N', substr $d, $p, 4;
     if ($n < 1 || $n > 1024) { $p++; next }
 
-    # Key, property, type and the payload's length word must all fit
-    # before we can believe anything.
     my $b = $p + 12 + $n * 2;
     if ($b + 4 > $len) { $p++; next }
 

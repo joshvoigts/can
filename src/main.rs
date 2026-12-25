@@ -10,14 +10,12 @@ mod linux;
 mod macos;
 mod shared;
 
-/// Shown after the help on macOS, where the home trash is all `can`
-/// can see. Wrapped by hand: clap only wraps when built with
-/// `wrap_help`, which we leave off to keep the dependency small.
+// Hand-wrap this because clap's wrap_help feature would add a dependency.
 const MACOS_NOTE: &str = concat!(
   "On macOS this only sees ~/.Trash. Items trashed from another ",
   "volume live in\n",
-  "that volume's trash, out of reach of --list, --restore, ",
-  "--undo and --purge.",
+  "that volume's trash, out of reach of --list, --restore and --undo.\n",
+  "--empty and --purge empty those trashes too, but leave their records behind.",
 );
 
 fn main() {
@@ -29,9 +27,6 @@ fn main() {
     .map(|values| values.cloned().collect())
     .unwrap_or_default();
 
-  // The `action` group lets clap allow one action flag at a time, and
-  // every action but `--restore` rejects file names, so the order
-  // below never has to break a tie between what the user asked for.
   if matches.get_flag("list") {
     list(verbose);
   } else if matches.get_flag("purge") {
@@ -113,10 +108,7 @@ fn command() -> Command {
         .value_name("file")
         .num_args(0..)
         .action(ArgAction::Append)
-        // Names arrive as raw bytes rather than as `String`: a file
-        // whose name is not valid UTF-8 is still a file the user can
-        // ask to trash, and the `String` parser would refuse the
-        // argument before `can` ever saw it.
+        // Preserve non-UTF-8 names as raw bytes.
         .value_parser(clap::value_parser!(OsString))
         .help("Files to move to the trash"),
     );
@@ -165,8 +157,6 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     let raw = OsStr::from_bytes(b"caf\xe9\xff.txt");
-    // Parsed straight from the bytes, the way the shell hands them
-    // over: `parse` takes `&str` and could not carry them.
     let matches = command()
       .try_get_matches_from([OsStr::new("can"), raw])
       .unwrap();

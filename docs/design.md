@@ -1,6 +1,6 @@
 # Design
 
-The rules `can` follows, and why they are the rules. See [macos-trash.md](macos-trash.md) for how macOS records where an item came from, which most of these rules exist to protect.
+The rules `can` follows, and why they are the rules. See [macos-trash.md](macos-trash.md) and [linux-trash.md](linux-trash.md) for the platform-specific records and layouts.
 
 ## Refuse rather than guess
 
@@ -16,7 +16,7 @@ It cuts both ways, though. Finder says it emptied the trash even when something 
 
 A rename can't cross filesystems, so `move_path` copies instead and then removes the trash copy. If that removal fails the user is told, since the item is back but a copy still sits in the trash and the next attempt would be refused as "already exists".
 
-## A batch is all or nothing
+## Undo is all or nothing
 
 Linux writes a `DeletionDate` into each `.trashinfo`, and `can` stamps a whole invocation with one, so an exact match is one command no matter how long the trashing took. macOS records no such stamp, so `same_batch` falls back to items that landed within a second of the newest.
 

@@ -15,13 +15,6 @@ use std::time::{Duration, SystemTime};
 use xdg::BaseDirectories;
 
 /// One item sitting in a trash directory.
-///
-/// Linux learns everything from the item's `.trashinfo` file. macOS
-/// learns the original path from Finder's `.DS_Store` put-back
-/// records, which carry no deletion date, so `deletion_date` is always
-/// `None` there. `trashed_at` is when the item entered the trash, as
-/// best each platform can tell, and is what `--undo` orders by and
-/// what `--list` shows when no date was recorded.
 #[derive(Debug, Clone)]
 pub(crate) struct TrashEntry {
   pub name: String,
@@ -55,13 +48,9 @@ pub fn purge(verbose: bool) {
 pub fn list(verbose: bool) {
   let mut entries = get_all_trash_entries();
 
-  // Sort entries by name for consistent output
   entries.sort_by(|a, b| a.name.cmp(&b.name));
 
   if entries.is_empty() {
-    // An empty trash lists as nothing, as every other action stays
-    // quiet unless asked. `-v` says so outright, so the silence isn't
-    // mistaken for a `can` that read nothing and said nothing.
     if verbose {
       println!("Trash is empty");
     }
@@ -85,9 +74,6 @@ pub fn list(verbose: bool) {
   }
 }
 
-/// When the item was deleted, as best the platform can say: the
-/// `DeletionDate` Linux records, or failing that the time the item
-/// entered the trash.
 fn deletion_stamp(entry: &TrashEntry) -> Option<String> {
   if let Some(date) = &entry.deletion_date {
     return Some(date.clone());
@@ -100,19 +86,16 @@ fn deletion_stamp(entry: &TrashEntry) -> Option<String> {
 pub fn get_all_trash_paths() -> Vec<PathBuf> {
   let mut trash_paths = Vec::new();
 
-  // Always include home trash
   let home_trash = get_home_trash_path();
   trash_paths.push(home_trash);
 
   if consts::OS == "linux" {
-    // Add per-device trash directories
     trash_paths.extend(linux::get_topdir_trash_paths());
   }
 
   trash_paths
 }
 
-/// Every item in every trash this platform knows about.
 fn get_all_trash_entries() -> Vec<TrashEntry> {
   let mut entries = Vec::new();
 
@@ -123,8 +106,6 @@ fn get_all_trash_entries() -> Vec<TrashEntry> {
   entries
 }
 
-/// The items in a single trash directory, read however that platform
-/// records them.
 fn trash_entries(trash_path: &Path) -> Vec<TrashEntry> {
   match consts::OS {
     "macos" => macos::get_entries(trash_path),
@@ -152,21 +133,13 @@ pub fn get_home_trash_path() -> PathBuf {
   }
 }
 
-/// How one item's trashing went.
-///
-/// Each platform is asked about a whole batch but reports failures per
-/// item, so the caller hears what became of every name it was given
-/// rather than stopping at the first one that would not go.
 #[derive(Debug)]
 pub(crate) enum Outcome {
   Trashed,
-  /// Why the item is still where it was.
   Failed(String),
 }
 
 pub fn move_files_to_trash(paths: &[OsString], verbose: bool) {
-  // Like `rm`, a name that cannot be trashed is reported and the rest
-  // carry on; the exit status is what says some of them failed.
   let mut to_delete: Vec<PathBuf> = Vec::new();
   let mut names: Vec<&OsStr> = Vec::new();
   let mut failures = 0;
@@ -180,10 +153,7 @@ pub fn move_files_to_trash(paths: &[OsString], verbose: bool) {
       continue;
     }
 
-    // Canonicalize to resolve symlinks and relative components. The
-    // result stays a `PathBuf` all the way to the platform: a name
-    // that is not valid UTF-8 has to arrive as the bytes it is, and
-    // rendering it to text on the way would replace those bytes.
+    // Keep paths as PathBuf so non-UTF-8 names survive.
     match fs::canonicalize(path) {
       Ok(abs_path) => {
         to_delete.push(abs_path);
@@ -207,9 +177,7 @@ pub fn move_files_to_trash(paths: &[OsString], verbose: bool) {
       _ => fail!("can: OS not supported"),
     };
 
-    // The platform answered for `to_delete`, which was filled
-    // alongside `names`, so each outcome is reported against the name
-    // the user gave rather than the path a symlink resolved to.
+    // Report outcomes against the names the user supplied.
     for (name, outcome) in names.iter().zip(outcomes) {
       match outcome {
         Outcome::Trashed => {
@@ -235,8 +203,7 @@ pub fn move_files_to_trash(paths: &[OsString], verbose: bool) {
   process::exit(0);
 }
 
-/// Put back the items the user named, matching the names the trash
-/// shows (`--list`) rather than the names they had originally.
+/// Restore items by the names shown in the trash.
 pub fn restore(names: &[OsString], verbose: bool) {
   if names.is_empty() {
     fail!("can: --restore needs the name of something in the trash");
@@ -247,10 +214,6 @@ pub fn restore(names: &[OsString], verbose: bool) {
   let mut failures = 0;
 
   for name in names {
-    // What the trash calls an item is text on both platforms — Linux
-    // writes it into a `.trashinfo`, macOS reads it out of Finder's
-    // `.DS_Store` — so a name is looked up the way `--list` would
-    // print it, however it reached us.
     let wanted_name = name.as_os_str().to_string_lossy();
     let matches: Vec<&TrashEntry> = entries
       .iter()
@@ -269,12 +232,7 @@ pub fn restore(names: &[OsString], verbose: bool) {
   }
 }
 
-/// Put back everything that went into the trash with the newest item.
-///
-/// The whole batch is refused when any item has no record of where it
-/// came from. A batch trashed in one go keeps a record for its first
-/// item only, so putting back what can be placed would strand the rest
-/// with nothing to say the undo was half done.
+/// Restore the newest item's batch.
 pub fn undo(verbose: bool) {
   let entries = get_all_trash_entries();
   let wanted = newest(&entries);
@@ -289,7 +247,6 @@ pub fn undo(verbose: bool) {
   }
 }
 
-/// What stops `--undo` from putting a whole batch back, if anything.
 fn undo_refusal(entries: &[&TrashEntry]) -> Option<String> {
   let unplaced = entries
     .iter()
@@ -310,11 +267,9 @@ fn undo_refusal(entries: &[&TrashEntry]) -> Option<String> {
   }
 }
 
-/// How close two trash times must be to count as one command when the
-/// platform records no batch stamp. Only macOS needs this.
+/// macOS has no batch stamp, so group items within one second.
 const UNDO_WINDOW: Duration = Duration::from_secs(1);
 
-/// The entries that went into the trash with the newest one.
 fn newest(entries: &[TrashEntry]) -> Vec<&TrashEntry> {
   let anchor = entries
     .iter()
@@ -330,13 +285,7 @@ fn newest(entries: &[TrashEntry]) -> Vec<&TrashEntry> {
     .collect()
 }
 
-/// Whether `entry` went into the trash in the same command as `anchor`.
-///
-/// Linux writes a `DeletionDate` into each `.trashinfo`, and `can`
-/// stamps a whole invocation with one, so an exact match is one
-/// command no matter how long the batch took to trash. macOS records
-/// no such stamp, so there we fall back to items that landed within
-/// `UNDO_WINDOW` of the anchor.
+/// Whether entry belongs to anchor's batch.
 fn same_batch(entry: &TrashEntry, anchor: &TrashEntry) -> bool {
   if let (Some(date), Some(anchor_date)) =
     (&entry.deletion_date, &anchor.deletion_date)
@@ -352,11 +301,6 @@ fn same_batch(entry: &TrashEntry, anchor: &TrashEntry) -> bool {
   }
 }
 
-/// How many entries could not be put back.
-///
-/// Items with no record of where they came from are counted rather than
-/// named: a batch trashed in one go leaves a record for its first item
-/// only, so naming the rest would print a line each.
 fn restore_entries(entries: &[&TrashEntry], verbose: bool) -> usize {
   let mut failures = 0;
   let mut unplaced = 0;
@@ -390,8 +334,6 @@ fn restore_entries(entries: &[&TrashEntry], verbose: bool) -> usize {
   failures
 }
 
-/// Move one entry back to where it came from, refusing to overwrite
-/// whatever is there now.
 fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
   let original = entry
     .original_path
@@ -399,9 +341,7 @@ fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
     .ok_or("original location unknown")?;
   let target = PathBuf::from(original);
 
-  // `Path::exists` follows symlinks, so a dangling one reads as free
-  // and the move would silently replace it. Only `NotFound` means the
-  // target is genuinely free.
+  // symlink_metadata also detects dangling symlinks.
   match fs::symlink_metadata(&target) {
     Err(e) if e.kind() == ErrorKind::NotFound => {}
     Ok(_) => {
@@ -410,8 +350,6 @@ fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
     Err(e) => return Err(format!("{}: {}", target.display(), e)),
   }
 
-  // Refuse when the folder is gone rather than let a cross-filesystem
-  // copy recreate it: that would not be putting the item back.
   if let Some(parent) = target.parent() {
     if !parent.is_dir() {
       return Err(format!("{} no longer exists", parent.display()));
@@ -433,14 +371,10 @@ fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
   Ok(target)
 }
 
-/// Move `from` to `to`, copying instead when they sit on different
-/// filesystems, which a rename cannot cross.
 fn move_path(from: &Path, to: &Path) -> io::Result<()> {
   match fs::rename(from, to) {
     Err(e) if e.kind() == ErrorKind::CrossesDevices => {
       copy_path(from, to)?;
-      // The item is back, but a copy still sits in the trash. Say so,
-      // since the next attempt would be refused as "already exists".
       remove_path(from).map_err(|e| {
         Error::new(
           e.kind(),
@@ -456,7 +390,6 @@ fn move_path(from: &Path, to: &Path) -> io::Result<()> {
   }
 }
 
-/// Remove a file or a whole directory, whichever `path` is.
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
   if path.is_dir() {
     fs::remove_dir_all(path)
@@ -465,8 +398,6 @@ pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
   }
 }
 
-/// Copy `source` to `dest`, recursing into directories and carrying
-/// permissions and timestamps across.
 pub(crate) fn copy_path(
   source: &Path,
   dest: &Path,
@@ -517,7 +448,6 @@ mod tests {
   use super::*;
   use std::time::UNIX_EPOCH;
 
-  /// A scratch directory under the system temp dir, removed on drop.
   struct Scratch(PathBuf);
 
   impl Scratch {
@@ -529,8 +459,7 @@ mod tests {
       ));
       let _ = fs::remove_dir_all(&path);
       fs::create_dir_all(&path).unwrap();
-      // macOS rewrites /var to /private/var, so only ever compare
-      // canonical paths.
+      // Compare canonical paths because macOS rewrites /var.
       Scratch(fs::canonicalize(&path).unwrap())
     }
   }
@@ -541,8 +470,6 @@ mod tests {
     }
   }
 
-  /// A file moved out of `original_dir` and into the trash, named the
-  /// way Finder renames a collision.
   fn trashed(
     scratch: &Scratch,
     original_dir: &Path,
@@ -622,7 +549,7 @@ mod tests {
     fs::create_dir_all(&original_dir).unwrap();
     let entry = trashed(&scratch, &original_dir, "a.txt");
 
-    // `exists()` would call this free; the move must not replace it.
+    // exists() would miss this symlink.
     let in_the_way = original_dir.join("a.txt");
     std::os::unix::fs::symlink(scratch.0.join("gone"), &in_the_way)
       .unwrap();
@@ -666,7 +593,6 @@ mod tests {
     );
   }
 
-  /// An entry carrying nothing but the time it entered the trash.
   fn stamped(
     name: &str,
     trashed_at: Option<SystemTime>,
@@ -681,8 +607,6 @@ mod tests {
     }
   }
 
-  /// An entry carrying an original location, the way the trash shows
-  /// one it can put back.
   fn placed(
     name: &str,
     trashed_at: Option<SystemTime>,
@@ -692,7 +616,6 @@ mod tests {
     entry
   }
 
-  /// An entry carrying a recorded deletion date, the way Linux does.
   fn dated(
     name: &str,
     deletion_date: &str,
@@ -733,9 +656,6 @@ mod tests {
 
   #[test]
   fn undo_takes_a_slow_batch() {
-    // One `can` invocation stamps every item with the same
-    // DeletionDate, so the whole batch comes back even if a
-    // cross-filesystem copy took seconds.
     let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
     let entries = vec![
       dated("a", "2026-11-25T14:00:00", Some(base)),
@@ -751,8 +671,6 @@ mod tests {
 
   #[test]
   fn undo_keeps_different_batches_apart() {
-    // Different DeletionDate means a different command, even when the
-    // two landed within a second of each other.
     let base = UNIX_EPOCH + Duration::from_secs(1_000_000);
     let entries = vec![
       dated("earlier", "2026-11-25T14:00:00", Some(base)),
@@ -838,8 +756,6 @@ mod tests {
 
   #[test]
   fn items_with_no_record_of_where_they_came_from_all_count() {
-    // A batch trashed in one go keeps a record for one item only, so
-    // the rest fail together and the count is what `--undo` reports.
     let first = stamped("a", None);
     let second = stamped("b", None);
 

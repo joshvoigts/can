@@ -4,17 +4,17 @@ What macOS records about a trashed item, and what that means for `can`. See [des
 
 ## One volume at a time
 
-`--list`, `--restore` and `--undo` only look at `~/.Trash`. Items trashed from another volume or iCloud Drive go to that volume's or iCloud Drive's trash, where those actions don't see them and `--purge` doesn't reach their records; `--empty` does clear them. `can --help` says so too.
+`--list`, `--restore` and `--undo` only look at `~/.Trash`. Items trashed from another volume or iCloud Drive go to that volume's or iCloud Drive's trash, where those actions don't see them. `--empty` and `--purge` clear those items directly, but `--purge` only removes the home trash's put-back records. `can --help` says so too.
 
 ## Trashing
 
 On macOS `can` trashes through `NSFileManager`'s `trashItemAtURL`, one item per call. That is the call `/usr/bin/trash` makes, so items land in their own volume's trash and the call records where the first item came from, which is what Finder's Put Back and `--restore` need. A macOS bug keeps that record for only the first item `trashItemAtURL` sees per process, so a batch trashes completely but only its first item can be placed; `--undo` refuses such a batch. Each call answers for its own item, so a failure comes with the reason to quote.
 
-The call refuses items inside a File Provider's folder with a permission error, even though Finder moves them: cloud storage services under `~/Library/CloudStorage` (Dropbox, OneDrive, Google Drive) and iCloud Drive under `~/Library/Mobile Documents`. Those items are handed to Finder instead: Finder moves them to the trash it uses for them and records where they came from, as it does for a drag to the Trash. A provider's own folder is never handed over, so a provider can't be trashed as a whole. The hand-off needs automation permission for Finder, the same permission `--empty` needs.
+The call refuses items inside a File Provider's folder with a permission error, even though Finder moves them: cloud storage services under `~/Library/CloudStorage` (Dropbox, OneDrive, Google Drive) and iCloud Drive under `~/Library/Mobile Documents`. Those items are handed to Finder instead: Finder moves them to the trash it uses for them and records where they came from, as it does for a drag to the Trash. A provider's own folder is never handed over, so a provider can't be trashed as a whole. The hand-off needs automation permission for Finder, the same permission `--empty` needs. Non-UTF-8 paths are omitted from this hand-off.
 
 ## Put-back records
 
-Finder keeps the original folder (`ptbL`) and original name (`ptbN`) of each item in `~/.Trash/.DS_Store`, keyed by the name the item has inside the trash. Both are written even when the name didn't change.
+Finder keeps the original folder (`ptbL`) and original name (`ptbN`) of each item in `~/.Trash/.DS_Store`, keyed by the name the item has inside the trash. Both are written even when the name didn't change. `ptbL` may be relative to the volume root or missing its leading `/`; an empty value means the volume root itself, and leading spaces are preserved. Without a `ptbN` record, `can` uses the in-trash name as the original name.
 
 Rewriting that store is out of scope for `can`, so a restored item keeps its record and Finder will show it in the Trash until it refreshes.
 
@@ -25,6 +25,8 @@ A `.DS_Store` is an undocumented B-tree: an allocator block whose offset table i
     u32 char_count | UTF-16BE key | 4-byte property | 4-byte type | payload
 
 `char_count` counts UTF-16 code units and nothing else; no terminator is included. A record is believed when its property is four printable characters, its type is one we know and its payload fits in the file. Anything else advances the scan by a single byte, so a bad length or an unknown type costs one record rather than the whole file. Every read is bounds checked, so `parse` cannot panic.
+
+`bool` payloads are one byte, `long`, `shor` and `type` payloads are four bytes, and `comp` and `dutc` payloads are eight bytes. `blob` and `ustr` payloads start with a `u32` length; the string length counts UTF-16 code units. Keys reject control characters to reduce false positives, while values may contain them because filenames can contain newlines.
 
 ### Records are lazy, and names are reused
 
@@ -52,7 +54,7 @@ Finder's answer is not the last word: `empty trash` reports success even when a 
 
 ## Purging
 
-`--purge` empties the trash and then removes those records for good. It quits Finder first and deletes the store only once Finder is gone, so a write on the way out can't bring the file back; launchd starts Finder again by itself, with an empty store. Finder's windows close and reopen, and anything Finder was copying is interrupted.
+`--purge` empties every trash that `--empty` reaches, quits Finder, and removes `~/.Trash/.DS_Store` for good. Other volumes' stores are left behind. The home store is deleted only once Finder is gone, so a write on the way out can't bring the file back; launchd starts Finder again by itself, with an empty store. Finder's windows close and reopen, and anything Finder was copying is interrupted.
 
 ## Inspecting the records by hand
 

@@ -1,63 +1,25 @@
-//! Minimal reader for the put-back records Finder keeps in a Trash
-//! directory's `.DS_Store`.
+//! Scan Finder's `.DS_Store` for put-back records.
 //!
-//! A `.DS_Store` is an undocumented B-tree: an allocator block whose
-//! offset table is padded out to "the next multiple of 256 entries",
-//! followed by pages holding records. That framing is described
-//! slightly differently by every write-up, and getting it wrong fails
-//! silently (we'd find no records), so instead of rebuilding the tree
-//! this scans the file for well-formed records:
-//!
-//!     u32 char_count | UTF-16BE key | 4-byte property | 4-byte type | payload
-//!
-//! `char_count` counts UTF-16 code units and nothing else; no
-//! terminator is included.
-//!
-//! A record is only believed when its property is four printable
-//! characters, its type is one we know and its payload fits in the
-//! file. Anything else advances the scan by a single byte, so a bad
-//! length or an unknown type costs us one record rather than the whole
-//! file. Every read is bounds checked; `parse` cannot panic.
-//!
-//! Finder writes `ptbL` (the original parent directory) and `ptbN`
-//! (the original name) for each item, and those are what make "Put
-//! Back" work. Both are written even when the name didn't change.
-//! Writes are lazy, so an item trashed moments ago may not have its
-//! records on disk yet, and emptying the trash leaves records behind
-//! for items that are gone — which is why we enumerate the trash and
-//! look records up, rather than the other way round. A name trashed
-//! before can also carry an older record pointing somewhere else, so
-//! a caller needs the store's write time to tell a current record from
-//! a leftover one.
+//! See `docs/macos-trash.md` for the record format and freshness rules.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-/// Longest key, in UTF-16 code units, that we'll believe. Finder allows
-/// 255 bytes of filename; this is generous slack.
+/// Maximum accepted key length in UTF-16 code units.
 const MAX_KEY_CHARS: u32 = 1024;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PutBack {
-  /// Original parent directory as Finder stored it, or `None` when
-  /// there was no `ptbL` record at all. It may be relative to the
-  /// volume root and may be missing its leading `/`. An empty string
-  /// is the volume root itself: Finder stores a file trashed from `/`
-  /// that way.
+  /// Original parent directory, or `None` when `ptbL` is absent.
   pub location: Option<String>,
-  /// Original name, which differs from the in-trash name when Finder
-  /// had to rename the item to avoid a collision.
+  /// Original name before Finder renamed the item.
   pub original_name: String,
 }
 
 impl PutBack {
-  /// The original path of `trashed_name`, or `None` when Finder left no
-  /// usable location record.
+  /// Join the original location and name.
   pub fn path(&self, trashed_name: &str) -> Option<String> {
-    // No trimming: a leading space is a legal first component of a
-    // relative location, and the value can't end in whitespace since
-    // it ends in `/`.
     let location = self.location.as_deref()?;
     let name = if self.original_name.is_empty() {
       trashed_name
@@ -78,8 +40,7 @@ impl PutBack {
   }
 }
 
-/// Read the put-back records of a Trash `.DS_Store`, keyed by the name
-/// the item has *inside* the trash.
+/// Read put-back records keyed by the item's in-trash name.
 pub fn put_back_records(ds_store: &Path) -> HashMap<String, PutBack> {
   match fs::read(ds_store) {
     Ok(data) => parse(&data),
@@ -94,9 +55,7 @@ fn parse(data: &[u8]) -> HashMap<String, PutBack> {
     match record_at(data, pos) {
       Some(record) => {
         if let Some(property) = record.put_back_property() {
-          // Finder only writes these as `ustr`. A `ptbL` of some
-          // other type is a false positive and must not overwrite a
-          // record we already have.
+          // Only `ustr` values can update put-back records.
           if let Some(value) = record.value {
             let entry = records.entry(record.key).or_default();
             if property == *b"ptbL" {
@@ -117,7 +76,6 @@ fn parse(data: &[u8]) -> HashMap<String, PutBack> {
 struct Record {
   key: String,
   property: [u8; 4],
-  /// Payload string, for the types that carry text.
   value: Option<String>,
   end: usize,
 }
@@ -167,9 +125,6 @@ fn record_at(data: &[u8], pos: usize) -> Option<Record> {
   })
 }
 
-/// Offset just past the payload of a record whose type starts at
-/// `type_at`, or `None` if the type is unknown or the payload would run
-/// past the end of the file.
 fn payload_end(
   data: &[u8],
   ty: &[u8; 4],
@@ -178,7 +133,6 @@ fn payload_end(
   let end = match ty {
     b"long" | b"shor" | b"type" => body.checked_add(4)?,
     b"bool" => body.checked_add(1)?,
-    // `comp` is an f64, `dutc` a Mac timestamp.
     b"comp" | b"dutc" => body.checked_add(8)?,
     b"blob" => {
       let len = be_u32(data, body)? as usize;
@@ -201,8 +155,6 @@ fn be_u32(data: &[u8], at: usize) -> Option<u32> {
   Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
-/// Decode big-endian UTF-16, rejecting odd lengths and lone
-/// surrogates.
 fn decode_utf16_be(bytes: &[u8]) -> Option<String> {
   if !bytes.len().is_multiple_of(2) {
     return None;
@@ -214,9 +166,6 @@ fn decode_utf16_be(bytes: &[u8]) -> Option<String> {
   String::from_utf16(&units).ok()
 }
 
-/// A record key. Real Finder keys never contain control characters,
-/// so rejecting them makes false positives much likelier to fail.
-/// Values are exempt: filenames may legitimately contain newlines.
 fn decode_key(bytes: &[u8]) -> Option<String> {
   let text = decode_utf16_be(bytes)?;
   if text.chars().any(|c| c.is_control()) {
@@ -233,7 +182,6 @@ mod tests {
     text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect()
   }
 
-  /// One record: key length, UTF-16 key, property, type, payload.
   fn record(
     key: &str,
     property: &str,
@@ -258,8 +206,7 @@ mod tests {
   }
 
   fn store(records: &[Vec<u8>]) -> Vec<u8> {
-    // Allocation-free prefix: the scanner resyncs over the B-tree
-    // framing, so a stand-in is enough.
+    // The scanner ignores arbitrary B-tree framing.
     let mut out = vec![0u8; 32];
     for rec in records {
       out.extend(rec);
@@ -347,8 +294,6 @@ mod tests {
 
   #[test]
   fn a_file_trashed_from_the_root_goes_back_to_the_root() {
-    // Finder stores an empty `ptbL` for a file trashed from `/`, which
-    // is a location, not a missing record.
     let data = store(&[record("a.png", "ptbL", "ustr", &ustr(""))]);
     let records = parse(&data);
     assert_eq!(
@@ -436,8 +381,6 @@ mod tests {
 
   #[test]
   fn values_may_contain_control_characters() {
-    // A newline is legal in a macOS filename, and Finder renames the
-    // item in the trash, so the name record is where it shows up.
     let trashed = "line break.txt 10.05.24 PM";
     let data = store(&[
       record(trashed, "ptbL", "ustr", &ustr("/tmp/")),
@@ -450,10 +393,7 @@ mod tests {
     );
   }
 
-  /// Verbatim bytes from a Trash `.DS_Store`: the `ptbN` record Finder
-  /// wrote for `db.sqlite3`, which it had renamed to `db.sqlite3
-  /// 7.52.59 PM` in the trash. Finder writes `ptbN` even when the name
-  /// didn't change, and the key length is a plain code-unit count.
+  // A record captured from Finder's .DS_Store.
   #[test]
   fn reads_a_record_finder_actually_wrote() {
     let data: &[u8] = &[
@@ -486,9 +426,7 @@ mod tests {
     assert_eq!(full.len(), 2);
     for end in 0..=data.len() {
       let records = parse(&data[..end]);
-      // A prefix may cut a record in half, but what it does return
-      // must be a complete record: no invented keys and no partial
-      // values.
+      // Truncation must not invent or partially decode records.
       for (key, put_back) in &records {
         let expected = full.get(key).expect("invented key");
         assert!(

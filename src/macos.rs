@@ -18,9 +18,6 @@ use std::str::from_utf8;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The items in a single trash directory: `~/.Trash` itself (unlike
-/// Linux, macOS keeps no `files`/`info` split), enriched with the
-/// put-back records Finder left behind when it trashed them.
 pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
   let store_path = trash_path.join(".DS_Store");
   let put_back = dsstore::put_back_records(&store_path);
@@ -39,10 +36,6 @@ pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
       continue;
     }
     let trashed_at = trashed_at(&dir_entry.path());
-    // Records outlive their items, so a name that was trashed before
-    // can still carry an older record pointing somewhere else. Only
-    // believe one if Finder has written the store since this item was
-    // trashed.
     let original_path = if could_know(written, trashed_at) {
       put_back.get(&name).and_then(|record| record.path(&name))
     } else {
@@ -61,9 +54,6 @@ pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
   entries
 }
 
-/// Whether a store last written at `written` could know about an item
-/// trashed at `trashed_at`. Unknown timestamps are trusted, since
-/// that's the only guess that doesn't throw away good records.
 fn could_know(
   written: Option<SystemTime>,
   trashed_at: Option<SystemTime>,
@@ -74,17 +64,6 @@ fn could_know(
   }
 }
 
-/// When Finder moved the item into the trash, as best we can tell.
-///
-/// Finder records no deletion date anywhere, but the filesystem keeps
-/// the "date added" its Trash window shows: the time the item was
-/// created or renamed into its directory, which the move to the trash
-/// sets. Failing that, moving an item updates its inode's change time,
-/// so that is the move. The change time is only a proxy: any later
-/// metadata change (a permissions tweak, a new extended attribute)
-/// moves it forward too, which can make the item look newer than the
-/// `.DS_Store` record that describes it and send `--list`/`--restore`
-/// to `unknown`.
 fn trashed_at(path: &Path) -> Option<SystemTime> {
   added_at(path).or_else(|| {
     let metadata = fs::symlink_metadata(path).ok()?;
@@ -92,12 +71,6 @@ fn trashed_at(path: &Path) -> Option<SystemTime> {
   })
 }
 
-/// When the item was added to the directory it sits in, which for an
-/// item in the trash is when it was trashed.
-///
-/// `stat` carries no such field, so it takes a `getattrlist` call, and
-/// only filesystems that record one answer. Symlinks are not followed,
-/// since it is the link that was trashed, not whatever it points at.
 #[cfg(target_os = "macos")]
 fn added_at(path: &Path) -> Option<SystemTime> {
   use std::ffi::CString;
@@ -114,9 +87,7 @@ fn added_at(path: &Path) -> Option<SystemTime> {
     forkattr: 0,
   };
 
-  // getattrlist packs its reply with the length up front and the
-  // fields four-byte aligned, so a `timespec` does not land where
-  // `libc::timespec` would put it.
+  // getattrlist aligns fields to four bytes, not to timespec's layout.
   #[repr(C, packed(4))]
   struct Reply {
     length: u32,
@@ -131,8 +102,7 @@ fn added_at(path: &Path) -> Option<SystemTime> {
     },
   };
   let size = size_of::<Reply>();
-  // SAFETY: `path` is a valid NUL-terminated string, `request` and
-  // `reply` are live and sized as the call is told they are.
+  // SAFETY: path is NUL-terminated; request and reply are valid and sized.
   let listed = unsafe {
     libc::getattrlist(
       path.as_ptr(),
@@ -143,8 +113,6 @@ fn added_at(path: &Path) -> Option<SystemTime> {
     )
   };
 
-  // A filesystem that keeps no added time reports only the length,
-  // leaving the caller to fall back to the change time.
   if listed != 0 || reply.length as usize != size {
     return None;
   }
@@ -159,28 +127,12 @@ fn added_at(_path: &Path) -> Option<SystemTime> {
   None
 }
 
-/// The inode's change time: when its metadata last changed.
 fn changed_at(metadata: &fs::Metadata) -> Option<SystemTime> {
   let secs = u64::try_from(metadata.ctime()).ok()?;
   let nanos = u32::try_from(metadata.ctime_nsec()).ok()?;
   UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
-/// Move the batch to the trash through `NSFileManager`, one item at a
-/// time.
-///
-/// `trashItemAtURL` is the call behind `/usr/bin/trash`: items land
-/// in their own volume's trash and the first item of a batch gets the
-/// put-back record Finder's "Put Back" needs. That record is the
-/// platform's limit — `trashItemAtURL` keeps a record for only the
-/// first item it sees per process — so `--undo` still refuses a batch
-/// whose items can't all be placed. What the call gives back is a
-/// per-item answer: a failure carries the reason to quote, so there
-/// is no command to spawn, no stderr to read and no filesystem to
-/// probe to learn what became of each item.
-///
-/// The one thing it refuses is an item in a File Provider's folder,
-/// which Finder can move. Those are handed to Finder instead.
 pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
   let home = canonical_home();
   let mut outcomes = Vec::with_capacity(files.len());
@@ -205,10 +157,7 @@ pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
     return outcomes;
   }
 
-  // Finder can fail partway, having trashed some of them already, so
-  // its error only explains what is still in place. When it reports no
-  // error, an item it left behind keeps the reason the system call
-  // gave.
+  // Finder may have moved some items before failing.
   let paths: Vec<PathBuf> = cloud
     .iter()
     .map(|&(index, _)| files[index].clone())
@@ -226,11 +175,7 @@ pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
   outcomes
 }
 
-/// Move one item to the trash, or say why it would not go.
-///
-/// Each call gets its own autorelease pool so the URL and the error
-/// it may return are freed straight away rather than at the end of a
-/// long batch.
+/// Each call gets its own autorelease pool.
 #[cfg(target_os = "macos")]
 fn trash_item(file: &Path) -> Result<(), String> {
   autoreleasepool(|_| {
@@ -246,9 +191,7 @@ fn trash_item(_file: &Path) -> Result<(), String> {
   Err("not macOS".to_string())
 }
 
-/// A file URL for `path`, built from the file system's own bytes
-/// rather than from text, so a name that is not valid UTF-8 still
-/// names the file it is.
+/// Build a file URL from the path's raw bytes.
 #[cfg(target_os = "macos")]
 fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
   use std::ffi::CString;
@@ -262,8 +205,7 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
   let is_dir = path
     .symlink_metadata()
     .is_ok_and(|metadata| metadata.is_dir());
-  // SAFETY: `bytes` is NUL-terminated and outlives the call, and the
-  // URL copies the path rather than borrowing it.
+  // SAFETY: bytes is NUL-terminated and outlives the copying call.
   Ok(unsafe {
     NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
       ptr, is_dir, None,
@@ -271,17 +213,12 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
   })
 }
 
-/// The home directory as canonical paths see it: the paths to trash
-/// are canonical, so a home reached through a symlink would never
-/// match otherwise, and the miss would be silent.
 fn canonical_home() -> Option<PathBuf> {
   let home = env::var_os("HOME")?;
   let given = Path::new(&home).to_path_buf();
   Some(fs::canonicalize(&given).unwrap_or(given))
 }
 
-/// Whether the item is still where it was: a trashed item is gone
-/// from there, and a dangling symlink still counts as there.
 fn still_there(path: &Path) -> bool {
   match fs::symlink_metadata(path) {
     Ok(_) => true,
@@ -289,16 +226,8 @@ fn still_there(path: &Path) -> bool {
   }
 }
 
-/// Whether `path` sits inside a File Provider's folder, the place
-/// macOS hands items to a File Provider extension. `NSFileManager`
-/// refuses to trash those with a permission error, while Finder moves
-/// them to the appropriate trash and records where they came from.
-///
-/// A provider's own folder is excluded: trashing one of those through
-/// Finder would remove the whole provider rather than an item in it.
-/// Cloud services nest a folder of their own under `CloudStorage`, so
-/// a provider is a level down and an item two; iCloud Drive's folder
-/// *is* the provider, so its items are one level down.
+/// Whether path is inside a File Provider domain, excluding the
+/// provider folder itself.
 fn in_file_provider_domain(path: &Path, home: &Path) -> bool {
   let library = home.join("Library");
   let cloud_storage = library.join("CloudStorage");
@@ -314,19 +243,11 @@ fn in_file_provider_domain(path: &Path, home: &Path) -> bool {
   inside(&cloud_storage, 2) || inside(&icloud, 1)
 }
 
-/// Ask Finder to move the items to the trash, so the system records
-/// where each came from as it does for a drag to the Trash.
-///
-/// The paths go in as arguments rather than into the script, so names
-/// holding quotes, backslashes or a pipe need no escaping. They are
-/// absolute, so none can be mistaken for an option and no `--` is
-/// needed to say where the options end.
 fn trash_with_finder(paths: &[PathBuf]) -> Result<(), String> {
   const SCRIPT: &str = r#"
 on run argv
   repeat with i from 1 to count of argv
-    -- Convert outside the tell block: inside it Finder resolves
-    -- `POSIX file` itself and fails with -1728.
+    -- Convert outside the tell block or Finder fails with -1728.
     set trashItem to POSIX file (item i of argv)
     tell application "Finder"
       delete trashItem
@@ -338,13 +259,6 @@ end run
   run_applescript(SCRIPT, &finder_paths(paths)).map(|_| ())
 }
 
-/// The paths Finder can be told about, as the arguments to hand
-/// `osascript`.
-///
-/// They reach AppleScript as text, and text cannot hold a name that
-/// is not valid UTF-8. Such an item is left out rather than sent under
-/// a rendering of its name, which would name some other item or none
-/// at all; the caller finds it still where it was and reports it.
 fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
   paths
     .iter()
@@ -353,33 +267,6 @@ fn finder_paths(paths: &[PathBuf]) -> Vec<&OsStr> {
     .collect()
 }
 
-/// Empty the trash: `~/.Trash` through Finder, and every other
-/// mounted volume's `.Trashes/<uid>` directly.
-///
-/// `empty trash` raises an error over a trash that already holds
-/// nothing, since it would put up a dialog instead and a script
-/// cannot answer one. `--empty` and `--purge` both run again over a
-/// trash the last run left clean, so the script asks Finder for the
-/// home trash item count and guards the call with it.
-///
-/// Finder's script only reaches `~/.Trash`: its `trash` collection
-/// does not include items in another volume's trash. Those are
-/// removed directly, leaving each volume's `.DS_Store` alone, as
-/// Finder does.
-///
-/// Finder can still be deleting when `empty trash` returns, and it
-/// reports success even when something survives, so `can` polls the
-/// home trash on disk with a deadline instead of trusting Finder's
-/// first answer. Every volume's trash is checked afterwards: an item
-/// still there, a timeout, or a trash that cannot be read is a
-/// failure.
-///
-/// It also owns `~/.Trash/.DS_Store`, and the store is deliberately
-/// left alone. Deleting it doesn't stick: Finder holds it in memory
-/// and writes its copy back on its next UI event, so the records would
-/// return. They are also harmless — `get_entries` only trusts a record
-/// written since the item was trashed, and the items they describe are
-/// gone.
 pub fn empty_trash(trash_path: &Path, verbose: bool) {
   const EMPTY_SCRIPT: &str = r#"
 tell application "Finder"
@@ -449,10 +336,7 @@ end tell
   }
 }
 
-/// The current user's trash directory on every mounted volume other
-/// than the home one, plus the boot volume's root and data volume
-/// trashes and iCloud Drive's trash, none of which sit under
-/// `/Volumes`.
+/// Other mounted, boot/data-volume, and iCloud Drive trashes.
 fn other_trash_paths() -> io::Result<Vec<PathBuf>> {
   let uid = unsafe { libc::getuid() }.to_string();
   let mut paths = volume_trash_paths(Path::new("/Volumes"), &uid)?;
@@ -471,10 +355,6 @@ fn other_trash_paths() -> io::Result<Vec<PathBuf>> {
   Ok(paths)
 }
 
-/// The `.Trashes/<uid>` path for each directory mounted under
-/// `volumes`. A path that doesn't exist holds nothing, so every
-/// mounted directory is included rather than only those with a trash
-/// directory already present.
 fn volume_trash_paths(
   volumes: &Path,
   uid: &str,
@@ -497,11 +377,6 @@ fn volume_trash_paths(
   Ok(paths)
 }
 
-/// Remove everything in one trash directory except Finder's store.
-///
-/// The home trash is emptied through Finder; this is for the other
-/// volumes' trashes, which Finder's script never reaches. A failure
-/// names the item that would not go.
 fn empty_trash_dir(trash_path: &Path) -> Result<(), String> {
   let entries = match fs::read_dir(trash_path) {
     Ok(entries) => entries,
@@ -538,11 +413,6 @@ fn empty_trash_dir(trash_path: &Path) -> Result<(), String> {
   failure.map_or(Ok(()), Err)
 }
 
-/// Wait for the home trash to be empty.
-///
-/// `Ok(true)` means the trash is empty. `Ok(false)` means the
-/// deadline expired with items still there, so the caller fails
-/// closed rather than waiting forever.
 fn wait_for_empty(
   mut has_items: impl FnMut() -> Result<bool, String>,
   timeout: Duration,
@@ -560,16 +430,6 @@ fn wait_for_empty(
   }
 }
 
-/// Empty the trash and then remove the put-back store for good, so the
-/// names and original folders of everything trashed stop being
-/// recorded.
-///
-/// The store can't simply be deleted: Finder keeps it in memory and
-/// writes its copy back on its next UI event, which is why emptying on
-/// its own leaves it alone. So Finder is quit first, and the store is
-/// removed only once it is gone — that way a flush on the way out
-/// can't undo the removal. launchd starts Finder again on its own, and
-/// the store it builds then is empty.
 pub fn purge(trash_path: &Path, verbose: bool) {
   empty_trash(trash_path, verbose);
 
@@ -592,11 +452,6 @@ pub fn purge(trash_path: &Path, verbose: bool) {
   }
 }
 
-/// Whether the trash holds anything besides its own store, so that
-/// removing the store could cost a record for an item still there.
-///
-/// A trash that isn't there holds nothing; any other read failure is
-/// an error, not an empty trash, so the caller can keep the records.
 fn has_items(trash_path: &Path) -> io::Result<bool> {
   match fs::read_dir(trash_path) {
     Ok(entries) => Ok(
@@ -609,15 +464,11 @@ fn has_items(trash_path: &Path) -> io::Result<bool> {
   }
 }
 
-/// Quit Finder and wait for it to be gone. Nothing has to start it
-/// again: launchd keeps it alive.
 fn stop_finder() {
   if !finder_running() {
     return;
   }
 
-  // A failure here means Finder left on its own, which is the state we
-  // were after anyway.
   let _ = Command::new("killall").arg("Finder").status();
 
   for _ in 0..50 {
@@ -640,9 +491,7 @@ fn finder_running() -> bool {
     .unwrap_or(false)
 }
 
-/// Run a script through `osascript`, passing `args` to its `run`
-/// handler. Anything on stderr means the script itself failed, since
-/// `osascript` reports errors there and nothing else.
+/// Run AppleScript and return stdout, or stderr on failure.
 fn run_applescript(
   script: &str,
   args: &[&OsStr],
@@ -821,7 +670,6 @@ mod tests {
     assert_eq!(result, Err("bad answer".to_string()));
   }
 
-  /// How stale a timestamp taken just now may look and still count.
   const FRESH: Duration = Duration::from_secs(5);
 
   fn fresh(at: SystemTime) -> bool {
@@ -840,15 +688,12 @@ mod tests {
 
     let original = original_dir.join("a.txt");
     fs::write(&original, "contents").unwrap();
-    // Filesystems that keep no added time leave nothing to check.
     let Some(created) = added_at(&original) else {
       fs::remove_dir_all(&dir).unwrap();
       return;
     };
     assert!(fresh(created), "{:?} is not fresh", created);
 
-    // The move has to land later than the creation for the test to
-    // tell whether it moved the added time at all.
     thread::sleep(Duration::from_millis(20));
     let trashed = trash.join("a.txt");
     fs::rename(&original, &trashed).unwrap();
@@ -939,8 +784,6 @@ mod tests {
     let icloud =
       "/Users/josh/Library/Mobile Documents/com~apple~CloudDocs";
 
-    // iCloud Drive's folder is the provider itself, so an item in it
-    // is one level down rather than two.
     assert!(in_file_provider_domain(
       Path::new(&format!("{icloud}/a.pdf")),
       home
@@ -994,7 +837,6 @@ mod tests {
     fs::remove_dir_all(&dir).unwrap();
   }
 
-  /// A name built from bytes that are not a UTF-8 string.
   fn raw_name(bytes: &[u8]) -> PathBuf {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStrExt;

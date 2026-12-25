@@ -34,7 +34,8 @@ Command line tool for moving files to the trash as an alternative to `rm`.
       -V, --version  Print version
 
     On macOS this only sees ~/.Trash. Items trashed from another volume live in
-    that volume's trash, out of reach of --list, --restore, --undo and --purge.
+    that volume's trash, out of reach of --list, --restore and --undo.
+    --empty and --purge empty those trashes too, but leave their records behind.
 
 Short options cluster, so `can -vl` is `can --verbose --list`. Use `--` to trash a file whose name begins with a dash: `can -- -weird-name`.
 
@@ -66,19 +67,20 @@ On macOS the item comes back with the name Finder recorded, but Finder's put-bac
 
     $ can --empty
 
-On macOS `can` asks Finder to empty the trash, which clears every volume's trash rather than just `~/.Trash` and copes with locked files. An already-empty trash is not an error.
+On macOS `can` asks Finder to empty `~/.Trash`, then empties other volumes' and iCloud Drive's trashes directly. It checks the trashes afterward and exits non-zero if anything survives. An already-empty trash is not an error.
 
 ### Purging
 
     $ can --purge
 
-macOS only. `--purge` empties the trash and then removes the records of where each item came from, so the names of the files you deleted and where they lived stop being stored. It quits Finder first, so Finder's windows close and reopen and anything Finder was copying is interrupted.
+macOS only. `--purge` empties every trash that `--empty` reaches, quits Finder, and removes the home trash's put-back records. It leaves other volumes' `.DS_Store` records behind. Quitting Finder closes and reopens its windows and interrupts anything it was copying.
 
 If something survives the emptying — locked, or owned by another user — `can` keeps the records and exits non-zero.
 
 ## Docs
 
 - [Design](docs/design.md) — why `can` refuses rather than guesses, how it groups a batch, and why restoring never overwrites.
+- [The Linux trash](docs/linux-trash.md) — trash layout, `.trashinfo` records, and moving items between filesystems.
 - [The macOS trash](docs/macos-trash.md) — how macOS records where an item came from, what `can` reads to find out, and how to inspect those records by hand.
 
 ## Release Instructions

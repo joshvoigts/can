@@ -1,6 +1,0 @@
-[build]
-target-dir = "target"
-
-[alias]
-xtask = "run --package xtask --"
-lint = "xtask"

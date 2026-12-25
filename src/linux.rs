@@ -17,8 +17,7 @@ use urlencoding::{decode, encode};
 
 pub fn empty_trash(verbose: bool) {
   let mut trash_paths = get_all_trash_paths();
-  // Deduplicate paths (home trash may also be listed as a
-  // per-device trash).
+  // Home trash may also appear as a per-device trash.
   trash_paths.sort_by_key(|p| {
     p.as_os_str()
       .to_os_string()
@@ -39,7 +38,6 @@ pub fn empty_trash(verbose: bool) {
     let info_dir = trash_path.join("info");
 
     if files_dir.exists() {
-      // Recursively remove all files and directories
       if let Ok(entries) = fs::read_dir(&files_dir) {
         for entry in entries.flatten() {
           let path = entry.path();
@@ -67,7 +65,6 @@ pub fn empty_trash(verbose: bool) {
     }
 
     if info_dir.exists() {
-      // Remove all trashinfo files
       if let Ok(entries) = fs::read_dir(&info_dir) {
         for entry in entries.flatten() {
           let path = entry.path();
@@ -90,7 +87,6 @@ pub fn empty_trash(verbose: bool) {
       }
     }
 
-    // Remove directorysizes cache if it exists
     let sizes_path = trash_path.join("directorysizes");
     if sizes_path.exists() {
       match fs::remove_file(&sizes_path) {
@@ -119,75 +115,82 @@ pub fn empty_trash(verbose: bool) {
 
 pub fn get_topdir_trash_paths() -> Vec<PathBuf> {
   let mut trash_paths = Vec::new();
-  let uid = get_current_uid();
-  // Only applicable on Linux
   if consts::OS != "linux" {
     return trash_paths;
   }
 
-  // Get all mount points
-  if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
-    for line in mounts.lines() {
-      let parts: Vec<&str> = line.split_whitespace().collect();
-      if parts.len() >= 2 {
-        let mount_point = PathBuf::from(parts[1]);
-        let fs_type = parts[2];
-
-        // Skip pseudo filesystems
-        if fs_type == "proc"
-          || fs_type == "sysfs"
-          || fs_type == "tmpfs"
-          || fs_type == "devpts"
-          || fs_type == "devtmpfs"
-          || fs_type == "cgroup"
-          || fs_type == "cgroup2"
-          || fs_type == "securityfs"
-          || fs_type == "pstore"
-          || fs_type == "bpf"
-          || fs_type == "tracefs"
-          || fs_type == "debugfs"
-          || fs_type == "hugetlbfs"
-          || fs_type == "mqueue"
-          || fs_type == "autofs"
-          || fs_type == "configfs"
-          || fs_type == "fusectl"
-          || fs_type == "selinuxfs"
-          || fs_type == "rpc_pipefs"
-          || fs_type == "binfmt_misc"
-        {
-          continue;
-        }
-
-        // Try method (1): $topdir/.Trash/$uid
-        let trash_method1 =
-          mount_point.join(".Trash").join(uid.to_string());
-        if trash_method1.exists()
-          && is_valid_trash_dir(&trash_method1)
-        {
-          trash_paths.push(trash_method1);
-          continue;
-        }
-
-        // Try method (2): $topdir/.Trash-$uid
-        let trash_method2 =
-          mount_point.join(format!(".Trash-{}", uid));
-        if trash_method2.exists() {
-          trash_paths.push(trash_method2);
-        }
-      }
+  let Ok(mounts) = read_mounts() else {
+    return trash_paths;
+  };
+  let uid = get_current_uid();
+  for (mount_point, fs_type) in mounts {
+    if is_pseudo_filesystem(&fs_type) {
+      continue;
+    }
+    if let Some(trash_path) = trash_path_at(&mount_point, uid) {
+      trash_paths.push(trash_path);
     }
   }
 
   trash_paths
 }
 
-fn get_trash_path_for_file(file_path: &Path) -> Option<PathBuf> {
-  let home_trash = get_home_trash_path();
-  let uid = get_current_uid();
+fn read_mounts() -> io::Result<Vec<(PathBuf, String)>> {
+  let content = fs::read_to_string("/proc/mounts")?;
+  Ok(
+    content
+      .lines()
+      .filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let _device = parts.next()?;
+        let mount_point = parts.next()?;
+        let fs_type = parts.next()?;
+        Some((PathBuf::from(mount_point), fs_type.to_string()))
+      })
+      .collect(),
+  )
+}
 
-  let canonical_path = file_path.canonicalize().ok()?;
-  let topdir = canonical_path.parent()?;
+fn is_pseudo_filesystem(fs_type: &str) -> bool {
+  matches!(
+    fs_type,
+    "proc"
+      | "sysfs"
+      | "tmpfs"
+      | "devpts"
+      | "devtmpfs"
+      | "cgroup"
+      | "cgroup2"
+      | "securityfs"
+      | "pstore"
+      | "bpf"
+      | "tracefs"
+      | "debugfs"
+      | "hugetlbfs"
+      | "mqueue"
+      | "autofs"
+      | "configfs"
+      | "fusectl"
+      | "selinuxfs"
+      | "rpc_pipefs"
+      | "binfmt_misc"
+  )
+}
 
+fn mount_point_for_path(
+  path: &Path,
+  mounts: &[(PathBuf, String)],
+) -> Option<PathBuf> {
+  mounts
+    .iter()
+    .filter(|(mount_point, fs_type)| {
+      !is_pseudo_filesystem(fs_type) && path.starts_with(mount_point)
+    })
+    .max_by_key(|(mount_point, _)| mount_point.components().count())
+    .map(|(mount_point, _)| mount_point.clone())
+}
+
+fn trash_path_at(topdir: &Path, uid: u32) -> Option<PathBuf> {
   let trash_method1 = topdir.join(".Trash").join(uid.to_string());
   if trash_method1.exists() && is_valid_trash_dir(&trash_method1) {
     return Some(trash_method1);
@@ -198,7 +201,42 @@ fn get_trash_path_for_file(file_path: &Path) -> Option<PathBuf> {
     return Some(trash_method2);
   }
 
-  Some(home_trash)
+  None
+}
+
+fn get_trash_path_for_file(file_path: &Path) -> Option<PathBuf> {
+  let canonical_path = file_path.canonicalize().ok()?;
+  let home_trash = get_home_trash_path();
+  let mounts = read_mounts().unwrap_or_default();
+  Some(select_trash_path(
+    &canonical_path,
+    &home_trash,
+    &mounts,
+    get_current_uid(),
+  ))
+}
+
+fn select_trash_path(
+  source: &Path,
+  home_trash: &Path,
+  mounts: &[(PathBuf, String)],
+  uid: u32,
+) -> PathBuf {
+  let home_path = fs::canonicalize(home_trash)
+    .unwrap_or_else(|_| home_trash.to_path_buf());
+  let (Some(source_topdir), Some(home_topdir)) = (
+    mount_point_for_path(source, mounts),
+    mount_point_for_path(&home_path, mounts),
+  ) else {
+    return home_trash.to_path_buf();
+  };
+
+  if source_topdir == home_topdir {
+    return home_trash.to_path_buf();
+  }
+
+  trash_path_at(&source_topdir, uid)
+    .unwrap_or_else(|| home_trash.to_path_buf())
 }
 
 fn is_valid_trash_dir(trash_dir: &Path) -> bool {
@@ -208,14 +246,10 @@ fn is_valid_trash_dir(trash_dir: &Path) -> bool {
 }
 
 fn get_current_uid() -> u32 {
-  // Get current user ID
   unsafe { libc::getuid() }
 }
 
 pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
-  // One stamp for the whole invocation, so every item of one `can`
-  // command shares a DeletionDate and `--undo` can put the batch back
-  // together no matter how long the trashing took.
   let deletion_date = ZonedDateTime::now()
     .strftime("%Y-%m-%dT%H:%M:%S")
     .to_string();
@@ -226,16 +260,8 @@ pub fn move_file_to_trash(files: &[PathBuf]) -> Vec<Outcome> {
     .collect()
 }
 
-/// Trash one item and say how it went.
-///
-/// Every refusal is a returned reason rather than an exit, so one item
-/// that will not go leaves the rest of the batch alone.
 fn trash_one(source_path: &Path, deletion_date: &str) -> Outcome {
-  // The trash records where an item came from as text: the spec has
-  // `.trashinfo`'s `Path=` hold a URI, and every reader decodes it as
-  // UTF-8. A name that is not valid UTF-8 therefore cannot be
-  // recorded, which means the item could never be put back — so refuse
-  // it rather than trash it under a record that lies about it.
+  // .trashinfo can only record UTF-8 paths.
   if source_path.to_str().is_none() {
     return Outcome::Failed("its name is not valid UTF-8".into());
   }
@@ -244,57 +270,57 @@ fn trash_one(source_path: &Path, deletion_date: &str) -> Outcome {
     return Outcome::Failed("no trash directory for it".into());
   };
 
-  if let Err(e) = create_trash_directories(&trash_path) {
+  trash_one_into(source_path, &trash_path, deletion_date)
+}
+
+fn trash_one_into(
+  source_path: &Path,
+  trash_path: &Path,
+  deletion_date: &str,
+) -> Outcome {
+  if let Err(e) = create_trash_directories(trash_path) {
     return Outcome::Failed(format!("could not make a trash: {e}"));
   }
 
   let files_dir = trash_path.join("files");
   let info_dir = trash_path.join("info");
 
-  // The whole path was checked as UTF-8 above, so its last component
-  // is too and needs no lossy rendering.
   let Some(file_name) =
     source_path.file_name().and_then(|name| name.to_str())
   else {
     return Outcome::Failed("it has no file name".into());
   };
 
-  // Find unique name, checking both files/ and info/ directories
   let dest_name = find_unique_name(&files_dir, &info_dir, file_name);
   let dest_path = files_dir.join(&dest_name);
   let info_path = info_dir.join(format!("{}.trashinfo", dest_name));
 
-  // Ensure no name collision before we touch the filesystem
   if info_path.exists() || dest_path.exists() {
     return Outcome::Failed("a name in the trash is taken".into());
   }
 
+  let source_is_dir = source_path.is_dir();
   if let Err(e) = move_into_trash(source_path, &dest_path) {
     return Outcome::Failed(format!("could not move it in: {e}"));
   }
 
-  // Create .trashinfo file atomically after move succeeds
   if let Err(err) = create_atomic_trashinfo(
     &info_path,
     source_path,
-    &trash_path,
+    trash_path,
     deletion_date,
   ) {
-    // If we cannot write the metadata, roll back the moved file
     let _ = remove_path(&dest_path);
     return Outcome::Failed(format!("could not record it: {err}"));
   }
 
-  // Update directory‑sizes cache for moved directories
-  if source_path.is_dir() {
-    update_directorysizes_cache(&trash_path, &dest_name);
+  if source_is_dir {
+    update_directorysizes_cache(trash_path, &dest_name);
   }
 
   Outcome::Trashed
 }
 
-/// Move an item into the trash, copying instead of renaming when the
-/// two sit on different filesystems, which a rename cannot cross.
 fn move_into_trash(source: &Path, dest: &Path) -> io::Result<()> {
   if fs::rename(source, dest).is_ok() {
     return Ok(());
@@ -302,8 +328,7 @@ fn move_into_trash(source: &Path, dest: &Path) -> io::Result<()> {
 
   copy_path(source, dest)?;
 
-  // The copy is in the trash, so the original has to go; failing that
-  // the copy comes back out rather than leave the item in both places.
+  // Avoid leaving the item in both places.
   let removed = if source.is_dir() {
     fs::remove_dir_all(source)
   } else {
@@ -362,12 +387,10 @@ fn create_atomic_trashinfo(
 ) -> io::Result<()> {
   let temp_path = info_path.with_extension("trashinfo.tmp");
 
-  // Determine if this is the home trash directory
   let home_trash = get_home_trash_path();
   let is_home_trash = trash_path == home_trash;
 
   let original_path_str = if is_home_trash {
-    // For home trash, try to use relative paths as per spec
     let parent = trash_path.parent().unwrap_or(Path::new("/"));
     if let Ok(stripped) = original_path.strip_prefix(parent) {
       if stripped.as_os_str().is_empty()
@@ -381,11 +404,9 @@ fn create_atomic_trashinfo(
       original_path.display().to_string()
     }
   } else {
-    // For topdir trash, use absolute paths as per spec
     original_path.display().to_string()
   };
 
-  // URL encode the path as required by the spec
   let encoded_path = encode(&original_path_str);
 
   let info_content = format!(
@@ -393,12 +414,10 @@ fn create_atomic_trashinfo(
     encoded_path, deletion_date
   );
 
-  // Ensure parent directory exists
   if let Some(parent_dir) = info_path.parent() {
     fs::create_dir_all(parent_dir)?;
   }
 
-  // Create temp file with exclusive access
   let file = OpenOptions::new()
     .write(true)
     .create_new(true)
@@ -409,7 +428,6 @@ fn create_atomic_trashinfo(
   writer.write_all(info_content.as_bytes())?;
   writer.flush()?;
 
-  // Atomic rename
   fs::rename(&temp_path, info_path)?;
   Ok(())
 }
@@ -421,10 +439,9 @@ fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
   if let Ok(dir_size) = calculate_directory_size(&dir_path) {
     let mtime = get_trashinfo_mtime(trash_path, dir_name);
 
-    // Read existing cache
     let mut cache_entries: HashMap<String, (u64, i64)> =
       HashMap::new();
-    let mut cache_names: HashMap<String, String> = HashMap::new(); // Store URL-encoded names
+    let mut cache_names: HashMap<String, String> = HashMap::new();
     if let Ok(content) = fs::read_to_string(&cache_path) {
       for line in content.lines() {
         let mut iter = line.splitn(3, ' ');
@@ -434,48 +451,44 @@ fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
         if let (Some(size), Some(mtime), Some(encoded_name)) =
           (size, mtime, encoded_name)
         {
-          let decoded_name =
-            decode(&encoded_name).expect("Failed to decode path");
-          cache_entries
-            .insert(decoded_name.to_string(), (size, mtime));
-          cache_names.insert(decoded_name.to_string(), encoded_name); // Keep the original encoded form
+          let Ok(decoded_name) = decode(&encoded_name) else {
+            eprintln!(
+              "Warning: failed to decode directorysizes entry: {}",
+              encoded_name
+            );
+            continue;
+          };
+          let decoded_name = decoded_name.into_owned();
+          cache_entries.insert(decoded_name.clone(), (size, mtime));
+          cache_names.insert(decoded_name, encoded_name);
         }
       }
     }
 
-    // Update entry (URL encode the directory name as per spec)
     let encoded_dir_name = encode(dir_name);
     cache_entries.insert(dir_name.to_string(), (dir_size, mtime));
     cache_names
       .insert(dir_name.to_string(), encoded_dir_name.to_string());
 
-    // Write to temp then rename using buffered writer
     let temp_path = cache_path.with_extension("tmp");
     match File::create(&temp_path).and_then(|file| {
       let mut writer = BufWriter::new(file);
 
-      // First pass: scan the files directory to mark seen entries
       let files_dir = trash_path.join("files");
       let mut seen_entries = HashSet::new();
       if let Ok(entries) = fs::read_dir(&files_dir) {
         for entry in entries.flatten() {
-          let entry_name = entry.file_name();
-          let name_str = entry_name.to_string_lossy();
-          if let Ok(decoded_name) = decode(&name_str) {
-            seen_entries.insert(decoded_name.to_string());
-          }
+          seen_entries
+            .insert(entry.file_name().to_string_lossy().into_owned());
         }
       }
 
-      // Second pass: write entries, removing unseen ones per spec's algorithm
       for (name, (size, mtime)) in cache_entries {
         if seen_entries.contains(&name) {
-          // Use the URL-encoded name from cache_names
           let encoded_name = cache_names.get(&name).unwrap_or(&name);
           let line = format!("{} {} {}\n", size, mtime, encoded_name);
           writer.write_all(line.as_bytes())?;
         }
-        // If not seen, the entry will be removed from cache (as per spec)
       }
 
       writer.flush()
@@ -486,12 +499,12 @@ fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
             "Warning: failed to update directorysizes: {}",
             e
           );
-          let _ = fs::remove_file(&temp_path); // Clean up temp file
+          let _ = fs::remove_file(&temp_path);
         }
       }
       Err(e) => {
         eprintln!("Warning: failed to write directorysizes: {}", e);
-        let _ = fs::remove_file(&temp_path); // Clean up temp file on error
+        let _ = fs::remove_file(&temp_path);
       }
     }
   }
@@ -507,7 +520,6 @@ fn calculate_directory_size(dir_path: &Path) -> io::Result<u64> {
         match calculate_directory_size(&path) {
           Ok(size) => total_size += size,
           Err(e) => {
-            // Log the error but continue with other entries
             eprintln!(
               "Warning: Failed to calculate size of {}: {}",
               path.display(),
@@ -530,7 +542,6 @@ fn get_trashinfo_mtime(trash_path: &Path, dir_name: &str) -> i64 {
     .join(format!("{}.trashinfo", dir_name));
   if let Ok(metadata) = fs::metadata(&info_path) {
     if let Ok(modified) = metadata.modified() {
-      // Convert to seconds since UNIX epoch
       if let Ok(duration) =
         modified.duration_since(SystemTime::UNIX_EPOCH)
       {
@@ -541,8 +552,6 @@ fn get_trashinfo_mtime(trash_path: &Path, dir_name: &str) -> i64 {
   0
 }
 
-/// The items in a single trash directory: each `files/<name>` paired
-/// with the `info/<name>.trashinfo` that records where it came from.
 pub fn get_entries(trash_path: &Path) -> Vec<TrashEntry> {
   let files_dir = trash_path.join("files");
   let info_dir = trash_path.join("info");
@@ -587,14 +596,10 @@ fn entry_from_paths(
   let mut deletion_date = None;
 
   for line in content.lines() {
-    // The spec says the first occurrence of each key wins.
     if let Some(value) = line.strip_prefix("Path=") {
       if original_path.is_some() {
         continue;
       }
-      // Relative paths are relative to the directory the trash
-      // directory sits in; absolute ones are used as they are. Either
-      // may be URL encoded.
       let decoded = match decode(value) {
         Ok(decoded) => decoded.to_string(),
         Err(_) => value.to_string(),
@@ -612,9 +617,6 @@ fn entry_from_paths(
     }
   }
 
-  // The info file is written when the item is trashed, so its mtime
-  // is when that happened. `--undo` orders by this and groups by the
-  // `DeletionDate` above.
   let trashed_at =
     fs::metadata(info_path).and_then(|m| m.modified()).ok();
 
@@ -634,7 +636,6 @@ mod tests {
   use std::ffi::OsStr;
   use std::os::unix::ffi::OsStrExt;
 
-  /// A scratch directory under the system temp dir.
   fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
       "can-{}-{}",
@@ -643,18 +644,18 @@ mod tests {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    // macOS rewrites /var to /private/var, so only ever compare the
-    // canonical spelling.
+    // Compare canonical paths because macOS rewrites /var.
     fs::canonicalize(&dir).unwrap()
   }
 
-  /// Refusing an item is what keeps one bad name from costing the rest
-  /// of the batch, so this is also the test that trashing answers
-  /// rather than exits: an earlier version called `fail!` here, which
-  /// would have ended the whole test run instead of returning a reason.
-  ///
-  /// The refusal happens before the filesystem is touched, so the item
-  /// need not exist and the test needs no trash directory of its own.
+  fn scratch_trash(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = scratch(tag);
+    let trash = dir.join("trash");
+    fs::create_dir_all(trash.join("files")).unwrap();
+    fs::create_dir_all(trash.join("info")).unwrap();
+    (dir, trash)
+  }
+
   #[test]
   fn a_name_the_trash_cannot_record_is_refused() {
     let source = PathBuf::from(OsStr::from_bytes(b"caf\xff\xe9.txt"));
@@ -700,6 +701,85 @@ mod tests {
       "contents"
     );
 
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn nested_file_uses_its_mount_trash() {
+    let dir = scratch("nested-trash");
+    let volume = dir.join("volume");
+    let nested = volume.join("folder");
+    fs::create_dir_all(&nested).unwrap();
+    let source = nested.join("a.txt");
+    fs::write(&source, "contents").unwrap();
+    let home_trash = dir.join("home-trash");
+    let volume_trash = volume.join(".Trash-123");
+    fs::create_dir_all(volume_trash.join("files")).unwrap();
+    fs::create_dir_all(volume_trash.join("info")).unwrap();
+    let mounts = vec![
+      (PathBuf::from("/"), "ext4".to_string()),
+      (volume, "ext4".to_string()),
+    ];
+
+    let selected =
+      select_trash_path(&source, &home_trash, &mounts, 123);
+
+    assert_eq!(selected, volume_trash);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn same_filesystem_uses_home_trash() {
+    let dir = scratch("home-trash-selection");
+    let source_dir = dir.join("folder");
+    fs::create_dir(&source_dir).unwrap();
+    let source = source_dir.join("a.txt");
+    fs::write(&source, "contents").unwrap();
+    let home_trash = dir.join("home-trash");
+    let other_trash = dir.join(".Trash-123");
+    fs::create_dir_all(other_trash.join("files")).unwrap();
+    fs::create_dir_all(other_trash.join("info")).unwrap();
+    let mounts = vec![(dir.clone(), "ext4".to_string())];
+
+    let selected =
+      select_trash_path(&source, &home_trash, &mounts, 123);
+
+    assert_eq!(selected, home_trash);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn moving_a_directory_writes_its_size_cache() {
+    let (dir, trash) = scratch_trash("cache-move");
+    let source = dir.join("folder%20name");
+    fs::create_dir_all(source.join("inside")).unwrap();
+    fs::write(source.join("inside/a.txt"), "contents").unwrap();
+
+    let outcome =
+      trash_one_into(&source, &trash, "2026-01-01T00:00:00");
+    assert!(matches!(outcome, Outcome::Trashed));
+
+    let cache =
+      fs::read_to_string(trash.join("directorysizes")).unwrap();
+    assert!(cache.starts_with("8 "), "{}", cache);
+    assert!(cache.contains("folder%2520name"), "{}", cache);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn malformed_size_cache_does_not_fail_trashing() {
+    let (dir, trash) = scratch_trash("cache-bad");
+    fs::write(trash.join("directorysizes"), "1 1 %FF\n").unwrap();
+    let source = dir.join("folder");
+    fs::create_dir(&source).unwrap();
+
+    let outcome =
+      trash_one_into(&source, &trash, "2026-01-01T00:00:00");
+    assert!(matches!(outcome, Outcome::Trashed));
+
+    let cache =
+      fs::read_to_string(trash.join("directorysizes")).unwrap();
+    assert!(cache.contains("folder"), "{}", cache);
     fs::remove_dir_all(&dir).unwrap();
   }
 }
