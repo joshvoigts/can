@@ -9,9 +9,11 @@ use jiff::ZonedDateTime;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env::consts;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use urlencoding::{decode, encode};
@@ -136,6 +138,30 @@ pub fn get_topdir_trash_paths() -> Vec<PathBuf> {
   trash_paths
 }
 
+fn decode_mount_field(field: &str) -> PathBuf {
+  let bytes = field.as_bytes();
+  let mut decoded = Vec::with_capacity(bytes.len());
+  let mut index = 0;
+  while index < bytes.len() {
+    if bytes[index] == b'\\' && index + 3 < bytes.len() {
+      let digits = &bytes[index + 1..index + 4];
+      if digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
+        let value = u16::from(digits[0] - b'0') * 64
+          + u16::from(digits[1] - b'0') * 8
+          + u16::from(digits[2] - b'0');
+        if value <= u16::from(u8::MAX) {
+          decoded.push(value as u8);
+          index += 4;
+          continue;
+        }
+      }
+    }
+    decoded.push(bytes[index]);
+    index += 1;
+  }
+  PathBuf::from(OsString::from_vec(decoded))
+}
+
 fn read_mounts() -> io::Result<Vec<(PathBuf, String)>> {
   let content = fs::read_to_string("/proc/mounts")?;
   Ok(
@@ -146,7 +172,7 @@ fn read_mounts() -> io::Result<Vec<(PathBuf, String)>> {
         let _device = parts.next()?;
         let mount_point = parts.next()?;
         let fs_type = parts.next()?;
-        Some((PathBuf::from(mount_point), fs_type.to_string()))
+        Some((decode_mount_field(mount_point), fs_type.to_string()))
       })
       .collect(),
   )
@@ -452,13 +478,17 @@ fn create_atomic_trashinfo(
     .create_new(true)
     .open(&temp_path)?;
 
-  let mut writer = BufWriter::new(file);
+  let result = (|| -> io::Result<()> {
+    let mut writer = BufWriter::new(file);
+    writer.write_all(info_content.as_bytes())?;
+    writer.flush()?;
+    fs::rename(&temp_path, info_path)
+  })();
 
-  writer.write_all(info_content.as_bytes())?;
-  writer.flush()?;
-
-  fs::rename(&temp_path, info_path)?;
-  Ok(())
+  if result.is_err() {
+    let _ = fs::remove_file(&temp_path);
+  }
+  result
 }
 
 fn update_directorysizes_cache(trash_path: &Path, dir_name: &str) {
@@ -686,6 +716,14 @@ mod tests {
   }
 
   #[test]
+  fn mount_fields_decode_octal_escapes() {
+    assert_eq!(
+      decode_mount_field(r"/mnt/My\040Drive\134backup"),
+      PathBuf::from("/mnt/My Drive\\backup")
+    );
+  }
+
+  #[test]
   fn a_name_the_trash_cannot_record_is_refused() {
     let source = PathBuf::from(OsStr::from_bytes(b"caf\xff\xe9.txt"));
 
@@ -809,6 +847,26 @@ mod tests {
     let cache =
       fs::read_to_string(trash.join("directorysizes")).unwrap();
     assert!(cache.contains("folder"), "{}", cache);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn failed_info_rename_removes_the_temporary_file() {
+    let (dir, trash) = scratch_trash("info-rename");
+    let original = dir.join("a.txt");
+    fs::write(&original, "contents").unwrap();
+    let info_path = trash.join("info/a.txt.trashinfo");
+    fs::create_dir(&info_path).unwrap();
+
+    let result = create_atomic_trashinfo(
+      &info_path,
+      &original,
+      &trash,
+      "2026-01-01T00:00:00",
+    );
+
+    assert!(result.is_err());
+    assert!(!trash.join("info/a.txt.trashinfo.tmp").exists());
     fs::remove_dir_all(&dir).unwrap();
   }
 

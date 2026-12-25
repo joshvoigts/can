@@ -453,15 +453,19 @@ pub fn purge(trash_path: &Path, verbose: bool) {
 }
 
 fn has_items(trash_path: &Path) -> io::Result<bool> {
-  match fs::read_dir(trash_path) {
-    Ok(entries) => Ok(
-      entries
-        .flatten()
-        .any(|entry| entry.file_name().to_str() != Some(".DS_Store")),
-    ),
-    Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-    Err(e) => Err(e),
+  let entries = match fs::read_dir(trash_path) {
+    Ok(entries) => entries,
+    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+    Err(e) => return Err(e),
+  };
+
+  for entry in entries {
+    let entry = entry?;
+    if entry.file_name().to_str() != Some(".DS_Store") {
+      return Ok(true);
+    }
   }
+  Ok(false)
 }
 
 fn stop_finder() {
