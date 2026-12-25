@@ -18,4 +18,6 @@ Home trash paths are made relative to the XDG data home when possible; per-volum
 
 `can` chooses a name absent from both `files/` and `info/`, moves the item, and then writes the info file through a temporary file and rename. A cross-filesystem move copies first and removes the source afterward; if that removal fails, the copied trash item is removed so the item is not left in both places.
 
+If writing the info file fails after the move, `can` tries to restore the original path. If restoration cannot complete, it leaves the trashed copy in place and reports its location.
+
 After moving a directory, `can` updates `directorysizes` with its recursive size, the info file's modification time, and the URL-encoded name. The cache is rewritten through a temporary file, and entries for items no longer in `files/` are dropped. Cache failures produce warnings without failing the trash operation.

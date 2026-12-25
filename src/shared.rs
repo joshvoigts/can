@@ -371,7 +371,7 @@ fn restore_entry(entry: &TrashEntry) -> Result<PathBuf, String> {
   Ok(target)
 }
 
-fn move_path(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn move_path(from: &Path, to: &Path) -> io::Result<()> {
   match fs::rename(from, to) {
     Err(e) if e.kind() == ErrorKind::CrossesDevices => {
       copy_path(from, to)?;

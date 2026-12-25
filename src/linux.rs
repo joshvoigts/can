@@ -1,6 +1,7 @@
 use crate::shared::copy_path;
 use crate::shared::get_all_trash_paths;
 use crate::shared::get_home_trash_path;
+use crate::shared::move_path;
 use crate::shared::remove_path;
 use crate::shared::Outcome;
 use crate::shared::TrashEntry;
@@ -310,8 +311,15 @@ fn trash_one_into(
     trash_path,
     deletion_date,
   ) {
-    let _ = remove_path(&dest_path);
-    return Outcome::Failed(format!("could not record it: {err}"));
+    return match restore_after_failed_info(source_path, &dest_path) {
+      Ok(()) => Outcome::Failed(format!(
+        "could not record it: {err}; restored the original"
+      )),
+      Err(restore_err) => Outcome::Failed(format!(
+        "could not record it: {err}; could not restore the original: {restore_err}; trashed copy remains at {}",
+        dest_path.display()
+      )),
+    };
   }
 
   if source_is_dir {
@@ -319,6 +327,27 @@ fn trash_one_into(
   }
 
   Outcome::Trashed
+}
+
+fn restore_after_failed_info(
+  source: &Path,
+  trashed: &Path,
+) -> Result<(), String> {
+  match fs::symlink_metadata(source) {
+    Ok(_) => {
+      return Err(format!("{} already exists", source.display()));
+    }
+    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    Err(e) => return Err(e.to_string()),
+  }
+
+  if let Some(parent) = source.parent() {
+    if !parent.is_dir() {
+      return Err(format!("{} no longer exists", parent.display()));
+    }
+  }
+
+  move_path(trashed, source).map_err(|e| e.to_string())
 }
 
 fn move_into_trash(source: &Path, dest: &Path) -> io::Result<()> {
@@ -780,6 +809,41 @@ mod tests {
     let cache =
       fs::read_to_string(trash.join("directorysizes")).unwrap();
     assert!(cache.contains("folder"), "{}", cache);
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn failed_info_write_restores_the_original() {
+    let (dir, trash) = scratch_trash("info-rollback");
+    let source = dir.join("a.txt");
+    fs::write(&source, "contents").unwrap();
+    fs::create_dir(trash.join("info/a.txt.trashinfo.tmp")).unwrap();
+
+    let outcome =
+      trash_one_into(&source, &trash, "2026-01-01T00:00:00");
+    let Outcome::Failed(reason) = outcome else {
+      panic!("trashing unexpectedly succeeded");
+    };
+
+    assert!(reason.contains("restored the original"), "{reason}");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "contents");
+    assert!(!trash.join("files/a.txt").exists());
+    fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn rollback_refuses_to_overwrite_and_preserves_copy() {
+    let dir = scratch("rollback-conflict");
+    let source = dir.join("a.txt");
+    let trashed = dir.join("trashed.txt");
+    fs::write(&source, "original").unwrap();
+    fs::write(&trashed, "trashed").unwrap();
+
+    let result = restore_after_failed_info(&source, &trashed);
+
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+    assert_eq!(fs::read_to_string(&trashed).unwrap(), "trashed");
     fs::remove_dir_all(&dir).unwrap();
   }
 }
